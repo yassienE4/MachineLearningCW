@@ -1,2 +1,11 @@
-/.DS_Store
+.DS_Store
 /Scraper/__pycache__
+# coursework brief: must not be posted publicly
+/reqs/
+# LaTeX build files
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.toc

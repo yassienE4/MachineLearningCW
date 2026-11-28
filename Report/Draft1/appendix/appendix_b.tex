@@ -1,0 +1,1513 @@
+\section{Source code}\label{app:code}
+Complete code of \texttt{Notebooks/used\_car\_price\_prediction.ipynb}, one listing per code cell, followed by the scraper modules it imports. Markdown cells and outputs are in the notebook on GitHub.
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 1}]
+from datetime import date
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, MaxNLocator
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+import seaborn as sns
+from IPython.display import Markdown, display
+from scipy.stats import loguniform, randint, uniform
+
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.cluster import KMeans
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.metrics import (
+    mean_absolute_error, mean_absolute_percentage_error, r2_score,
+    root_mean_squared_error, silhouette_score,
+)
+from sklearn.model_selection import (
+    GridSearchCV, KFold, RandomizedSearchCV, cross_validate, train_test_split,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.tree import DecisionTreeRegressor
+
+sns.set_theme(style='whitegrid', context='notebook')
+plt.rcParams['figure.dpi'] = 110
+plt.rcParams['axes.titleweight'] = 'bold'
+pd.set_option('display.max_columns', None)
+
+
+def find_project_root(start: Path) -> Path:
+    """Find the repository root without hard-coding a machine-specific path."""
+    for candidate in (start, *start.parents):
+        if (candidate / 'Data').is_dir() and (candidate / 'Scraper').is_dir():
+            return candidate
+    raise FileNotFoundError('Could not find the project root (a folder containing Data/ and Scraper/).')
+
+
+PROJECT_ROOT = find_project_root(Path.cwd().resolve())
+SCRAPER_DIR = PROJECT_ROOT / 'Scraper'
+RAW_DATA_DIR = PROJECT_ROOT / 'Data' / 'raw'
+CLEAN_DIR = PROJECT_ROOT / 'Data' / 'clean'
+FIGURES_DIR = PROJECT_ROOT / 'Report' / 'Draft1' / 'images'  # figures reused in the report
+for directory in (RAW_DATA_DIR, CLEAN_DIR, FIGURES_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+# Global configuration
+RUN_SCRAPER = False           # True = scrape a fresh snapshot (slow; results change over time)
+SNAPSHOT_DATE = '2026-10-13'  # archived snapshot used for every result reported in this notebook
+RANDOM_STATE = 42             # one fixed seed for the split, CV folds, K-Means and all models
+TEST_SIZE = 0.20
+CV_FOLDS = 5
+
+if str(SCRAPER_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRAPER_DIR))
+
+from hatla2ee_scraper import scrape_cars
+from clean_used_cars_csv import clean_cars
+
+
+def save_figure(fig, name: str) -> None:
+    """Save a figure for the report as well as showing it inline."""
+    fig.savefig(FIGURES_DIR / name, dpi=200, bbox_inches='tight')
+
+
+print(f'Project root: {PROJECT_ROOT}')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 2}]
+if RUN_SCRAPER:
+    SNAPSHOT_DATE = date.today().isoformat()
+    raw_data_path = Path(scrape_cars(output_dir=str(RAW_DATA_DIR), snapshot_date=SNAPSHOT_DATE))
+    print(f'Raw scrape saved to: {raw_data_path}')
+else:
+    raw_data_path = RAW_DATA_DIR / f'{SNAPSHOT_DATE}_used_cars_raw.csv'
+    if not raw_data_path.is_file():
+        raise FileNotFoundError(f'Raw dataset not found: {raw_data_path}')
+    print(f'Using archived raw snapshot: {raw_data_path.name}')
+
+CLEANED_DATA_PATH = CLEAN_DIR / f'{SNAPSHOT_DATE}_used_cars_cleaned.csv'
+cleaned_cars = clean_cars(raw_data_path, CLEANED_DATA_PATH)
+
+print(f'Clean dataset saved to: {CLEANED_DATA_PATH.name}')
+print(f'Unique listings: {len(cleaned_cars):,}')
+cleaned_cars.head()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 3}]
+df = pd.read_csv(CLEANED_DATA_PATH)
+print(f'Dataset shape: {df.shape[0]:,} rows × {df.shape[1]} columns')
+display(df.head())
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 4}]
+data_dictionary = pd.DataFrame([
+    ('id', 'Identifier', 'Listing identifier; useful for uniqueness checks, not as a model feature.'),
+    ('title', 'Potential feature', 'Original listing title; may overlap with brand, model, and year.'),
+    ('year', 'Potential feature', 'Vehicle model year.'),
+    ('ad_date', 'Unavailable', 'Scraper output is empty in this dataset.'),
+    ('transmission', 'Potential feature', 'Scraper encoding: 1 = Automatic and 0 = Manual.'),
+    ('price', 'Target', 'Advertised price in Egyptian pounds (EGP).'),
+    ('fingerprint', 'Identifier', 'Listing-price fingerprint used during de-duplication.'),
+    ('fuel', 'Potential feature', 'Fuel type from the listing.'),
+    ('brand', 'Potential feature', 'Vehicle manufacturer.'),
+    ('model', 'Potential feature', 'Vehicle model name.'),
+    ('color', 'Unavailable', 'Scraper output is empty in this dataset.'),
+    ('class', 'Unavailable', 'Scraper output is empty in this dataset.'),
+    ('km', 'Potential feature', 'Mileage stored as text, for example, 120,000 KM.'),
+    ('city', 'Potential feature', 'Listing location; values may include city and district.'),
+], columns=['Column', 'Role', 'Description'])
+display(data_dictionary)
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 5}]
+profile = pd.DataFrame({
+    'dtype': df.dtypes.astype(str),
+    'missing_values': df.isna().sum(),
+    'missing_%': (df.isna().mean() * 100).round(1),
+    'unique_values': df.nunique(dropna=True),
+}).sort_values('missing_values', ascending=False)
+
+duplicate_checks = pd.DataFrame({
+    'Check': ['Exact duplicate rows', 'Duplicate listing IDs', 'Duplicate fingerprints'],
+    'Count': [df.duplicated().sum(), df['id'].duplicated().sum(), df['fingerprint'].duplicated().sum()],
+})
+
+display(profile)
+display(duplicate_checks)
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 6}]
+model_counts = (
+    df.groupby('model', dropna=False)
+    .size()
+    .rename('listing_count')
+    .sort_values(ascending=False)
+)
+brand_model_counts = (
+    df.groupby(['brand', 'model'], dropna=False)
+    .size()
+    .rename('listing_count')
+    .reset_index()
+)
+
+model_uniqueness_summary = pd.DataFrame({
+    'Grouping': ['Model name only', 'Brand + model'],
+    'Distinct groups': [model_counts.size, len(brand_model_counts)],
+    'Groups appearing once': [(model_counts == 1).sum(), (brand_model_counts['listing_count'] == 1).sum()],
+    'Groups appearing more than once': [(model_counts > 1).sum(), (brand_model_counts['listing_count'] > 1).sum()],
+})
+display(model_uniqueness_summary)
+
+print('A model is unique only when its listing count is 1. The detailed brand-model counts below are sorted alphabetically by model, matching the requested check.')
+display(brand_model_counts.sort_values(['model', 'brand']).head(20))
+
+city_distribution = (
+    df.groupby('city', dropna=False)
+    .size()
+    .rename('listing_count')
+    .reset_index()
+    .sort_values('listing_count', ascending=True)
+)
+print(f'Unique location values: {len(city_distribution):,}')
+display(city_distribution)
+
+top_cities = city_distribution.tail(15)
+plt.figure(figsize=(11, 7))
+plt.barh(top_cities['city'], top_cities['listing_count'], color='#3182bd')
+plt.title('Top 15 listing locations')
+plt.xlabel('Listings')
+plt.ylabel('Location')
+plt.tight_layout()
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 7}]
+df_eda = df.copy()
+df_eda['km_numeric'] = pd.to_numeric(
+    df_eda['km'].astype(str).str.replace(r'[^0-9]', '', regex=True),
+    errors='coerce',
+)
+df_eda['transmission_label'] = df_eda['transmission'].map({1: 'Automatic', 0: 'Manual'}).fillna('Unknown')
+fuel_map = {
+    'gas': 'Gas',
+    'diesel': 'Diesel',
+    'natural gas': 'Natural Gas',
+    'electric': 'Electric',
+    'hybrid': 'Hybrid',
+}
+df_eda['fuel_display'] = (
+    df_eda['fuel'].astype(str).str.strip().str.lower().map(fuel_map).fillna('Unknown')
+)
+
+display(df_eda[['km', 'km_numeric', 'transmission', 'transmission_label', 'fuel', 'fuel_display']].head())
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 8}]
+quality_checks = pd.DataFrame({
+    'Issue': [
+        'All-missing source columns',
+        'Zero-price listings',
+        'Zero-kilometre listings',
+        'Price at or above 100 million EGP',
+        'Mileage at or above 1 million KM',
+        'Model year after 2026',
+    ],
+    'Count': [
+        int((df.isna().mean() == 1).sum()),
+        int((df_eda['price'] == 0).sum()),
+        int((df_eda['km_numeric'] == 0).sum()),
+        int((df_eda['price'] >= 100_000_000).sum()),
+        int((df_eda['km_numeric'] >= 1_000_000).sum()),
+        int((df_eda['year'] > 2026).sum()),
+    ],
+})
+quality_checks['Share of listings (%)'] = (100 * quality_checks['Count'] / len(df_eda)).round(2)
+display(quality_checks)
+
+flagged_records = df_eda.loc[
+    (df_eda['price'] == 0)
+    | (df_eda['km_numeric'] == 0)
+    | (df_eda['price'] >= 100_000_000)
+    | (df_eda['km_numeric'] >= 1_000_000)
+    | (df_eda['year'] > 2026),
+    ['id', 'title', 'year', 'price', 'km', 'fuel_display', 'brand', 'model', 'city'],
+].sort_values(['price', 'km'], ascending=[False, False])
+
+print(f'Representative flagged records (showing {min(15, len(flagged_records)):,} of {len(flagged_records):,}):')
+display(flagged_records.head(15))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 9}]
+numeric_summary = df_eda[['price', 'year', 'km_numeric']].describe(
+    percentiles=[0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99]
+).T
+numeric_summary['median'] = df_eda[['price', 'year', 'km_numeric']].median()
+display(numeric_summary.round(2))
+
+km_limits = df_eda['km_numeric'].quantile([0.01, 0.99])
+price_zoom_limits = df_eda['price'].quantile([0.05, 0.95])
+mileage_spread_limits = df_eda['km_numeric'].quantile([0.05, 0.95])
+price_zoom = df_eda[df_eda['price'].between(*price_zoom_limits)]
+km_visible = df_eda[df_eda['km_numeric'].between(*km_limits)]
+mileage_spread_zoom = df_eda[df_eda['km_numeric'].between(*mileage_spread_limits)]
+numeric_formatter = FuncFormatter(lambda value, _: f'{value:,.0f}')
+year_formatter = FuncFormatter(lambda value, _: f'{value:.0f}')
+
+fig, axes = plt.subplots(2, 3, figsize=(17, 9))
+
+sns.histplot(data=price_zoom, x='price', bins=60, ax=axes[0, 0], color='#2c7fb8')
+axes[0, 0].set_xlim(price_zoom_limits.iloc[0], price_zoom_limits.iloc[1])
+axes[0, 0].set_title('Advertised price distribution (central 90%)')
+axes[0, 0].set_xlabel('Price (EGP)')
+
+sns.boxplot(y=price_zoom['price'], ax=axes[0, 1], color='#7fcdbb', showfliers=False)
+axes[0, 1].set_ylim(price_zoom_limits.iloc[0], price_zoom_limits.iloc[1])
+axes[0, 1].set_title('Advertised price spread (central 90%)')
+axes[0, 1].set_ylabel('Price (EGP)')
+
+sns.histplot(data=df_eda, x='year', discrete=True, ax=axes[0, 2], color='#fdae61')
+axes[0, 2].set_title('Listings by model year')
+axes[0, 2].set_xlabel('Model year')
+
+sns.histplot(data=km_visible, x='km_numeric', bins=60, ax=axes[1, 0], color='#756bb1')
+axes[1, 0].set_xlim(km_limits.iloc[0], km_limits.iloc[1])
+axes[1, 0].set_title('Mileage distribution (central 98%)')
+axes[1, 0].set_xlabel('Mileage (KM)')
+
+sns.boxplot(y=mileage_spread_zoom['km_numeric'], ax=axes[1, 1], color='#9ecae1', showfliers=False)
+axes[1, 1].set_ylim(mileage_spread_limits.iloc[0], mileage_spread_limits.iloc[1])
+axes[1, 1].set_title('Mileage spread (central 90%)')
+axes[1, 1].set_ylabel('Mileage (KM)')
+
+sns.histplot(data=km_visible, x='year', y='km_numeric', bins=35, cbar=True, ax=axes[1, 2], cmap='Blues')
+axes[1, 2].set_ylim(km_limits.iloc[0], km_limits.iloc[1])
+axes[1, 2].set_title('Mileage by model year (central 98%)')
+axes[1, 2].set_xlabel('Model year')
+axes[1, 2].set_ylabel('Mileage (KM)')
+
+axes[0, 0].xaxis.set_major_locator(MaxNLocator(nbins=5, prune='both'))
+axes[0, 1].yaxis.set_major_locator(MaxNLocator(nbins=6))
+axes[0, 1].set_xticks([])
+axes[1, 1].set_xticks([])
+axes[0, 0].tick_params(axis='x', labelrotation=25)
+
+for ax in axes.flat:
+    ax.xaxis.set_major_formatter(numeric_formatter)
+    ax.yaxis.set_major_formatter(numeric_formatter)
+
+axes[0, 2].xaxis.set_major_formatter(year_formatter)
+axes[1, 2].xaxis.set_major_formatter(year_formatter)
+
+plt.tight_layout()
+save_figure(fig, 'numerical_distributions.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 10}]
+def top_counts(frame: pd.DataFrame, column: str, n: int = 15) -> pd.DataFrame:
+    return frame[column].value_counts().head(n).sort_values()
+
+fig, axes = plt.subplots(3, 2, figsize=(17, 17))
+
+for ax, column, label, color in [
+    (axes[0, 0], 'brand', 'Brand', '#3182bd'),
+    (axes[0, 1], 'model', 'Model', '#31a354'),
+    (axes[1, 0], 'city', 'Location', '#756bb1'),
+]:
+    counts = top_counts(df_eda, column)
+    ax.barh(counts.index, counts.values, color=color)
+    ax.set_title(f'Top 15 {label.lower()} values by listing count')
+    ax.set_xlabel('Listings')
+
+fuel_counts = df_eda['fuel_display'].value_counts().sort_values()
+axes[1, 1].barh(fuel_counts.index, fuel_counts.values, color='#e6550d')
+axes[1, 1].set_title('Listings by fuel type')
+axes[1, 1].set_xlabel('Listings')
+
+transmission_counts = df_eda['transmission_label'].value_counts().reindex(['Automatic', 'Manual', 'Unknown']).dropna()
+axes[2, 0].bar(transmission_counts.index, transmission_counts.values, color=['#41ab5d', '#9ecae1', '#bdbdbd'])
+axes[2, 0].set_title('Listings by transmission')
+axes[2, 0].set_ylabel('Listings')
+
+brand_share = df_eda['brand'].value_counts(normalize=True).head(10).mul(100).sort_values()
+axes[2, 1].barh(brand_share.index, brand_share.values, color='#dd1c77')
+axes[2, 1].set_title('Top 10 brands as a share of listings')
+axes[2, 1].set_xlabel('Share of listings (%)')
+
+plt.tight_layout()
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 11}]
+positive_price = df_eda[df_eda['price'] > 0].copy()
+top_brands = df_eda['brand'].value_counts().head(10).index
+top_brand_prices = positive_price[positive_price['brand'].isin(top_brands)]
+
+fig, axes = plt.subplots(2, 2, figsize=(18, 13))
+
+sns.scatterplot(data=positive_price, x='year', y='price', alpha=0.25, s=18, ax=axes[0, 0], color='#2b8cbe')
+axes[0, 0].set_yscale('log')
+axes[0, 0].set_title('Price and model year')
+axes[0, 0].set_xlabel('Model year')
+axes[0, 0].set_ylabel('Price (EGP, logarithmic scale)')
+
+sns.scatterplot(data=positive_price, x='km_numeric', y='price', alpha=0.25, s=18, ax=axes[0, 1], color='#8856a7')
+axes[0, 1].set_xscale('symlog', linthresh=1_000)
+axes[0, 1].set_yscale('log')
+axes[0, 1].set_title('Price and mileage')
+axes[0, 1].set_xlabel('Mileage (KM, symmetric-log scale)')
+axes[0, 1].set_ylabel('Price (EGP, logarithmic scale)')
+
+sns.boxplot(data=top_brand_prices, x='price', y='brand', order=top_brands, ax=axes[1, 0], color='#a1d99b', showfliers=False)
+axes[1, 0].set_xscale('log')
+axes[1, 0].set_title('Price distribution for the 10 most-listed brands')
+axes[1, 0].set_xlabel('Price (EGP, logarithmic scale; outliers hidden)')
+axes[1, 0].set_ylabel('Brand')
+
+sns.boxplot(data=positive_price, x='price', y='fuel_display', ax=axes[1, 1], color='#fdae6b', showfliers=False)
+axes[1, 1].set_xscale('log')
+axes[1, 1].set_title('Price distribution by fuel type')
+axes[1, 1].set_xlabel('Price (EGP, logarithmic scale; outliers hidden)')
+axes[1, 1].set_ylabel('Fuel type')
+
+plt.tight_layout()
+plt.show()
+
+correlation_columns = ['price', 'year', 'km_numeric', 'transmission']
+spearman_corr = df_eda[correlation_columns].corr(method='spearman')
+plt.figure(figsize=(7, 5))
+sns.heatmap(spearman_corr, annot=True, fmt='.2f', cmap='vlag', center=0, vmin=-1, vmax=1)
+plt.title('Spearman rank correlations among numeric fields')
+plt.tight_layout()
+plt.show()
+
+median_price_by_transmission = positive_price.groupby('transmission_label')['price'].median().sort_values()
+display(median_price_by_transmission.rename('Median price (EGP)').to_frame())
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 12}]
+top_brand = df_eda['brand'].value_counts().idxmax()
+top_brand_count = int(df_eda['brand'].value_counts().max())
+median_price = df_eda['price'].median()
+price_p99 = df_eda['price'].quantile(0.99)
+year_price_corr = spearman_corr.loc['year', 'price']
+km_price_corr = spearman_corr.loc['km_numeric', 'price']
+empty_columns = ', '.join(profile.index[profile['missing_%'].eq(100)].tolist())
+
+display(Markdown(f'''### Key observations
+
+- The dataset contains **{len(df_eda):,} raw listings** and **{df_eda['id'].nunique():,} unique listing IDs**. `{top_brand}` is the most common brand, with {top_brand_count:,} listings.
+- Advertised price is strongly right-skewed: the median is **{median_price:,.0f} EGP**, while the 99th percentile is **{price_p99:,.0f} EGP**. Means should therefore be interpreted carefully.
+- In this sample, price has a positive Spearman association with model year ({year_price_corr:.2f}) and a negative association with recorded mileage ({km_price_corr:.2f}). These are associations, not causal estimates.
+- Brand, model, location, fuel type, transmission, year, and mileage are plausible future model inputs. `id` and `fingerprint` should remain identifiers rather than predictive features.
+
+### Deferred to preprocessing
+
+- Resolve the all-missing fields: **{empty_columns}**.
+- Decide how to treat zero values, extreme prices and mileages, future model years, and inconsistent categorical labels.
+- Convert selected fields, encode categories, scale features when required by the chosen model, and construct train/validation/test splits without leakage.
+'''))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 13}]
+MAX_PRICE_EGP = 100_000_000
+MAX_MILEAGE_KM = 1_000_000
+MIN_YEAR = 1950
+MAX_YEAR = 2026
+
+working = df.copy()
+working['mileage_km'] = pd.to_numeric(
+    working['km'].astype('string').str.replace(r'[^0-9]', '', regex=True),
+    errors='coerce',
+)
+
+invalid_price = working['price'].isna() | working['price'].le(0) | working['price'].ge(MAX_PRICE_EGP)
+invalid_mileage = working['mileage_km'].isna() | working['mileage_km'].ge(MAX_MILEAGE_KM)
+invalid_year = working['year'].isna() | ~working['year'].between(MIN_YEAR, MAX_YEAR)
+valid_rows = ~(invalid_price | invalid_mileage | invalid_year)
+
+cleaning_audit = pd.DataFrame({
+    'rule': [
+        'Invalid price (missing, zero, or at least 100 million EGP)',
+        'Invalid mileage (missing or at least 1 million KM)',
+        'Invalid model year (outside 1950–2026)',
+        'Removed by one or more rules',
+    ],
+    'rows': [invalid_price.sum(), invalid_mileage.sum(), invalid_year.sum(), (~valid_rows).sum()],
+})
+cleaning_audit['share_of_input_%'] = (100 * cleaning_audit['rows'] / len(working)).round(2)
+display(cleaning_audit)
+
+cleaned = working.loc[valid_rows].copy()
+print(f'Rows retained after numeric validation: {len(cleaned):,} ({len(cleaned) / len(working):.1%} of input).')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 14}]
+GOVERNORATE_CITIES = {
+    'Cairo': ['Cairo', 'Mohandessin', 'Nasr city', 'El Marg', 'Sheraton', 'Heliopolis', 'El Manial', 'Mokattam', 'El Gamaleya', 'Al Shorouk', 'Shobra', 'Tagamo3 - New Cairo', 'New Administrative Capital', 'Badr City', 'Zamalek', 'Ain Shams', 'Madinaty', 'Maadi', 'Warraq', 'El Katameya', 'El Salam City'],
+    'Giza': ['Imbaba', 'Kerdasa', 'Dokki', 'Saft El Laban', 'El Haram', 'Sheikh Zayed City', '6 October', 'Giza', 'Pyramids Gardens'],
+    'Dakahlia': ['Mit Ghamr', 'El Senbellawein', 'Dikirnis', 'Mansoura', 'Dakahlia'],
+    'Red Sea': ['Ras Gharib', 'Safaga', 'Hurghada', 'El Gouna', 'Red Sea'],
+    'Luxor': ['Luxor'], 'Sharkia': ['Dyarb Negm', 'Bilbeis'], 'Damietta': ['Damietta'],
+    'Monufia': ['Sadat City', 'Shibin el Kom', 'El Bagour', 'Ashmoun', 'Menouf', 'Quesna', 'Monufia', 'Tala'],
+    'Alexandria': ['Alexandria', 'Borg el arab', 'Amreya', 'Abu Qir', 'Agamy'],
+    'Qalubia': ['Kafr Shukr', 'Banha', 'Khanka', 'Touhk', 'El Qanater El Khayreya', 'Qalyub', 'Shibin El Qanater', 'Obour City', 'Qalyubia'],
+    'Kafr el-Sheikh': ['Kafr el-Sheikh'], 'El Minya': ['El Minya'],
+    'ALGharbia': ['El Mahalla', 'Kafr El Zayat', 'Zefta', 'Tanta', 'Gharbia'],
+    'ALSharqia': ['Faqous', 'Minya Al Qamh', 'Zagazig', 'Sharqia', 'Abu Kabir', '10th of Ramadan'],
+    'Helwan': ['Helwan'], 'Aswan': ['Kom Ombo', 'Aswan'], 'Matrouh': ['Marsa Matrouh', 'El-Alamein'],
+    'South Sinai': ['Sharm el-Sheikh'], 'North Sinai': ['El-Arish'], 'Sohag': ['Sohag'],
+    'Ismailia': ['Ismailia'], 'Suez': ['Suez'], 'Qena': ['Qena'],
+    'ElBeheira': ['Damanhur', 'Kom Hamada', 'Edku', 'Kafr el-Dawwar', 'Abu Hummus', 'Rosetta', 'Beheira'],
+    'Beni Suef': ['Beni Suef'], 'El Wadi El Gedid': ['El Wadi El Gedid'],
+    'Faiyum': ['Faiyum'], 'Asyut': ['Asyut'], 'Port Said': ['Port Said'],
+}
+
+CITY_TO_GOVERNORATE = {
+    city.casefold(): governorate
+    for governorate, cities in GOVERNORATE_CITIES.items()
+    for city in cities
+}
+
+def find_gover(city: object) -> str:
+    """Return a governorate for a city/district, or an empty string if unmapped."""
+    if pd.isna(city):
+        return ''
+    for city_part in str(city).split(','):
+        governorate = CITY_TO_GOVERNORATE.get(city_part.strip().casefold())
+        if governorate:
+            return governorate
+    return ''
+
+def normalize_text(series: pd.Series) -> pd.Series:
+    return series.astype('string').str.strip().replace('', pd.NA)
+
+fuel_map = {
+    'gas': 'Gas', 'diesel': 'Diesel', 'natural gas': 'Natural Gas',
+    'electric': 'Electric', 'hybrid': 'Hybrid',
+}
+
+cleaned['brand'] = normalize_text(cleaned['brand'])
+cleaned['model'] = normalize_text(cleaned['model'])
+location = normalize_text(cleaned['city'])
+cleaned['governorate'] = location.map(find_gover).replace('', 'Other / Unmapped')
+cleaned['fuel'] = normalize_text(cleaned['fuel']).str.lower().map(fuel_map).fillna('Unknown')
+cleaned['transmission'] = cleaned['transmission'].map({1: 'Automatic', 0: 'Manual'}).fillna('Unknown')
+
+governorate_distribution = (
+    cleaned.groupby('governorate', dropna=False).size().rename('listing_count')
+    .sort_values(ascending=False).to_frame()
+)
+display(governorate_distribution)
+
+unmapped_locations = (
+    location.loc[cleaned['governorate'].eq('Other / Unmapped')]
+    .value_counts().rename('listing_count').to_frame()
+)
+print(f'Unmapped listings: {unmapped_locations["listing_count"].sum() if not unmapped_locations.empty else 0:,}')
+display(unmapped_locations.head(20))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 15}]
+MODEL_READY_COLUMNS = [
+    'id', 'price', 'year', 'mileage_km', 'transmission', 'fuel',
+    'brand', 'model', 'governorate',
+]
+
+cars = (
+    cleaned.loc[:, MODEL_READY_COLUMNS]
+    .rename(columns={'id': 'listing_id'})
+    .sort_values('listing_id')
+    .reset_index(drop=True)
+)
+
+# Sanity checks on the modelling table.
+assert cars['listing_id'].is_unique
+assert cars['price'].gt(0).all() and cars['price'].lt(MAX_PRICE_EGP).all()
+assert cars['mileage_km'].between(0, MAX_MILEAGE_KM, inclusive='left').all()
+assert cars['year'].between(MIN_YEAR, MAX_YEAR).all()
+assert cars.notna().all().all()
+
+print(f'Modelling table: {len(cars):,} rows × {cars.shape[1]} columns')
+display(cars.head())
+display(cars.isna().sum().rename('missing_values').to_frame())
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 16}]
+TARGET_COLUMN = 'price'
+ID_COLUMN = 'listing_id'
+NUMERIC_FEATURES = ['year', 'mileage_km']
+CATEGORICAL_FEATURES = ['transmission', 'fuel', 'brand', 'model', 'governorate']
+CLUSTER_FEATURES = ['year', 'mileage_km']  # inputs to the unsupervised K-Means step
+FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+
+X = cars.loc[:, FEATURE_COLUMNS].copy()
+y = cars[TARGET_COLUMN].copy()
+listing_ids = cars[ID_COLUMN].copy()
+
+price_bins = pd.qcut(y, q=10, duplicates='drop')
+
+X_train, X_test, y_train, y_test, id_train, id_test = train_test_split(
+    X, y, listing_ids,
+    test_size=TEST_SIZE,
+    random_state=RANDOM_STATE,
+    stratify=price_bins,
+)
+
+split_summary = pd.DataFrame({
+    'rows': [len(X_train), len(X_test)],
+    'median_price': [y_train.median(), y_test.median()],
+    'mean_price': [y_train.mean(), y_test.mean()],
+}, index=['train', 'test']).round(0)
+display(split_summary)
+print(f'Predictor columns: {FEATURE_COLUMNS}')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 17}]
+K_RANGE = range(2, 11)
+scaled_cluster_inputs = StandardScaler().fit_transform(X_train[CLUSTER_FEATURES])
+
+k_rows = []
+for k in K_RANGE:
+    kmeans = KMeans(n_clusters=k, n_init=10, random_state=RANDOM_STATE).fit(scaled_cluster_inputs)
+    k_rows.append({
+        'k': k,
+        'inertia': kmeans.inertia_,
+        'silhouette': silhouette_score(
+            scaled_cluster_inputs, kmeans.labels_, sample_size=5_000, random_state=RANDOM_STATE
+        ),
+    })
+k_selection = pd.DataFrame(k_rows)
+N_CLUSTERS = int(k_selection.loc[k_selection['silhouette'].idxmax(), 'k'])
+
+display(k_selection.round(3))
+print(f'Selected number of clusters (highest silhouette): k = {N_CLUSTERS}')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 18}]
+class KMeansClusterFeatures(BaseEstimator, TransformerMixin):
+    """Standardise the input columns, fit K-Means, and output one-hot cluster membership."""
+
+    def __init__(self, n_clusters=3, random_state=RANDOM_STATE):
+        self.n_clusters = n_clusters
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        self.scaler_ = StandardScaler().fit(X)
+        self.kmeans_ = KMeans(
+            n_clusters=self.n_clusters, n_init=10, random_state=self.random_state
+        ).fit(self.scaler_.transform(X))
+        return self
+
+    def predict(self, X):
+        return self.kmeans_.predict(self.scaler_.transform(X))
+
+    def transform(self, X):
+        return np.eye(self.n_clusters)[self.predict(X)]
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array([f'cluster_{i}' for i in range(self.n_clusters)], dtype=object)
+
+
+# Profile the clusters found on the full training set.
+cluster_model = KMeansClusterFeatures(n_clusters=N_CLUSTERS).fit(X_train[CLUSTER_FEATURES])
+train_clusters = cluster_model.predict(X_train[CLUSTER_FEATURES])
+
+cluster_profile = (
+    X_train.assign(cluster=train_clusters, price=y_train)
+    .groupby('cluster')
+    .agg(listings=('price', 'size'), median_year=('year', 'median'),
+         median_mileage_km=('mileage_km', 'median'), median_price_egp=('price', 'median'))
+    .sort_values('median_year')
+)
+display(cluster_profile)
+
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+axes[0].plot(k_selection['k'], k_selection['inertia'], marker='o', color='#2c7fb8')
+axes[0].set_title('Elbow: within-cluster inertia')
+axes[0].set_xlabel('Number of clusters (k)')
+axes[0].set_ylabel('Inertia')
+axes[1].plot(k_selection['k'], k_selection['silhouette'], marker='o', color='#e6550d')
+axes[1].axvline(N_CLUSTERS, color='grey', linestyle='--', label=f'selected k = {N_CLUSTERS}')
+axes[1].set_title('Silhouette score')
+axes[1].set_xlabel('Number of clusters (k)')
+axes[1].set_ylabel('Silhouette')
+axes[1].legend()
+visible = X_train['mileage_km'].le(X_train['mileage_km'].quantile(0.99))
+sns.scatterplot(
+    x=X_train.loc[visible, 'year'], y=X_train.loc[visible, 'mileage_km'],
+    hue=train_clusters[visible.to_numpy()], palette='Set2', s=12, alpha=0.6, ax=axes[2],
+)
+axes[2].set_title(f'K-Means segments (k = {N_CLUSTERS}, central 99% mileage)')
+axes[2].set_xlabel('Model year')
+axes[2].set_ylabel('Mileage (KM)')
+axes[2].yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.0f}'))
+axes[2].legend(title='Cluster')
+plt.tight_layout()
+save_figure(fig, 'kmeans_selection.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 19}]
+def build_preprocessor(use_clusters: bool = True) -> ColumnTransformer:
+    transformers = [
+        ('numeric', Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('scaler', StandardScaler()),
+        ]), NUMERIC_FEATURES),
+        ('categorical', Pipeline([
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('one_hot', OneHotEncoder(handle_unknown='ignore')),
+        ]), CATEGORICAL_FEATURES),
+    ]
+    if use_clusters:
+        transformers.append(('kmeans', Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('clusters', KMeansClusterFeatures(n_clusters=N_CLUSTERS)),
+        ]), CLUSTER_FEATURES))
+    return ColumnTransformer(transformers, remainder='drop')
+
+
+def build_model(regressor, log_target: bool, use_clusters: bool = True) -> TransformedTargetRegressor:
+    """Preprocessing + regressor, optionally trained on log(price). Predictions are always in EGP."""
+    pipeline = Pipeline([('preprocess', build_preprocessor(use_clusters)), ('model', regressor)])
+    if log_target:
+        return TransformedTargetRegressor(regressor=pipeline, func=np.log, inverse_func=np.exp)
+    return TransformedTargetRegressor(regressor=pipeline)  # identity transform = raw price
+
+
+CV = KFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+SCORING = {
+    'MAE': 'neg_mean_absolute_error',
+    'RMSE': 'neg_root_mean_squared_error',
+    'R2': 'r2',
+    'MAPE': 'neg_mean_absolute_percentage_error',
+}
+PRIMARY_METRIC = 'MAE'
+
+
+def summarise_cv(cv_results: dict) -> dict:
+    """Convert cross_validate output into positive mean/std values for each metric."""
+    summary = {}
+    for metric in SCORING:
+        scores = cv_results[f'test_{metric}']
+        scores = scores if metric == 'R2' else -scores
+        if metric == 'MAPE':
+            scores = scores * 100
+        summary[metric] = scores.mean()
+        summary[f'{metric}_std'] = scores.std()
+    return summary
+
+
+def regression_metrics(y_true, y_pred) -> dict:
+    return {
+        'MAE': mean_absolute_error(y_true, y_pred),
+        'RMSE': root_mean_squared_error(y_true, y_pred),
+        'R2': r2_score(y_true, y_pred),
+        'MAPE': 100 * mean_absolute_percentage_error(y_true, y_pred),
+    }
+
+
+feature_count = build_preprocessor().fit(X_train).transform(X_train.head()).shape[1]
+print(f'Encoded feature count (with {N_CLUSTERS} cluster columns): {feature_count:,}')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 20}]
+BASELINE_MODELS = {
+    'Linear Regression': LinearRegression(),
+    'Ridge Regression': Ridge(random_state=RANDOM_STATE),
+    'Decision Tree': DecisionTreeRegressor(random_state=RANDOM_STATE),
+    'Random Forest': RandomForestRegressor(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1),
+}
+
+baseline_rows = []
+for model_name, regressor in BASELINE_MODELS.items():
+    for target_name, log_target in [('Raw price', False), ('Log price', True)]:
+        start = time.perf_counter()
+        results = cross_validate(
+            build_model(clone(regressor), log_target), X_train, y_train,
+            cv=CV, scoring=SCORING,
+        )
+        baseline_rows.append({
+            'Model': model_name, 'Target': target_name, 'log_target': log_target,
+            **summarise_cv(results), 'seconds': time.perf_counter() - start,
+        })
+
+baseline_results = pd.DataFrame(baseline_rows)
+best_target_rows = baseline_results.loc[baseline_results.groupby('Model')[PRIMARY_METRIC].idxmin()]
+USE_LOG_TARGET = dict(zip(best_target_rows['Model'], best_target_rows['log_target']))
+
+display(
+    baseline_results.drop(columns='log_target')
+    .style.format({'MAE': '{:,.0f}', 'MAE_std': '{:,.0f}', 'RMSE': '{:,.0f}', 'RMSE_std': '{:,.0f}',
+                   'R2': '{:.3f}', 'R2_std': '{:.3f}', 'MAPE': '{:.1f}%', 'MAPE_std': '{:.1f}',
+                   'seconds': '{:.1f}'})
+    .hide(axis='index')
+)
+print('Target kept for each model (lower CV MAE):')
+for model_name, log_target in USE_LOG_TARGET.items():
+    print(f'  {model_name:<18} -> {"log price" if log_target else "raw price"}')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 21}]
+fig, ax = plt.subplots(figsize=(10, 5))
+order = list(BASELINE_MODELS)
+sns.barplot(data=baseline_results, x='Model', y='MAE', hue='Target', order=order,
+            palette=['#9ecae1', '#3182bd'], ax=ax)
+for container, target_name in zip(ax.containers, ['Raw price', 'Log price']):
+    stds = baseline_results.set_index(['Target', 'Model']).loc[target_name].reindex(order)['MAE_std']
+    centers = [bar.get_x() + bar.get_width() / 2 for bar in container]
+    ax.errorbar(centers, [bar.get_height() for bar in container], yerr=stds.to_numpy(),
+                fmt='none', ecolor='black', capsize=4, linewidth=1)
+ax.set_title('Baseline 5-fold CV MAE: raw vs log price target (error bars = 1 std)')
+ax.set_xlabel('')
+ax.set_ylabel('CV MAE (EGP)')
+ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.0f}'))
+plt.tight_layout()
+save_figure(fig, 'baseline_target_comparison.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 22}]
+def model_params(prefix_params: dict) -> dict:
+    """Strip the pipeline prefix from search parameters, e.g. regressor__model__alpha -> alpha."""
+    return {key.replace('regressor__model__', ''): value for key, value in prefix_params.items()}
+
+
+def run_search(search, label: str):
+    start = time.perf_counter()
+    search.fit(X_train, y_train)
+    best = search.cv_results_
+    i = search.best_index_
+    print(f'{label}: {time.perf_counter() - start:,.0f}s, best CV MAE = {-best["mean_test_MAE"][i]:,.0f} EGP')
+    print(f'  best params: {model_params(search.best_params_)}')
+    return search
+
+
+ridge_search = run_search(GridSearchCV(
+    build_model(Ridge(random_state=RANDOM_STATE), USE_LOG_TARGET['Ridge Regression']),
+    param_grid={'regressor__model__alpha': np.logspace(-3, 3, 25)},
+    cv=CV, scoring=SCORING, refit=PRIMARY_METRIC, n_jobs=-1, return_train_score=True,
+), 'Ridge (GridSearchCV)')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 23}]
+tree_search = run_search(GridSearchCV(
+    build_model(DecisionTreeRegressor(random_state=RANDOM_STATE), USE_LOG_TARGET['Decision Tree']),
+    param_grid={
+        'regressor__model__max_depth': [5, 10, 15, 20, 25, None],
+        'regressor__model__min_samples_split': [2, 10, 20],
+        'regressor__model__min_samples_leaf': [1, 2, 5, 10, 20],
+    },
+    cv=CV, scoring=SCORING, refit=PRIMARY_METRIC, n_jobs=-1, return_train_score=True,
+), 'Decision tree (GridSearchCV)')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 24}]
+forest_search = run_search(RandomizedSearchCV(
+    build_model(RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=1), USE_LOG_TARGET['Random Forest']),
+    param_distributions={
+        'regressor__model__n_estimators': randint(100, 501),
+        'regressor__model__max_depth': [None, 10, 20, 30, 40],
+        'regressor__model__min_samples_split': [2, 5, 10],
+        'regressor__model__min_samples_leaf': [1, 2, 4, 8],
+        'regressor__model__max_features': ['sqrt', 0.3, 0.5, 1.0],
+    },
+    n_iter=60, cv=CV, scoring=SCORING, refit=PRIMARY_METRIC, n_jobs=-1,
+    return_train_score=True, random_state=RANDOM_STATE,
+), 'Random forest (RandomizedSearchCV)')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 25}]
+SEARCHES = {'Ridge Regression': ridge_search, 'Decision Tree': tree_search, 'Random Forest': forest_search}
+
+tuning_rows = []
+for model_name, search in SEARCHES.items():
+    res, i = search.cv_results_, search.best_index_
+    default = best_target_rows.set_index('Model').loc[model_name]
+    tuning_rows.append({
+        'Model': model_name,
+        'Target': 'log price' if USE_LOG_TARGET[model_name] else 'raw price',
+        'Default CV MAE': default['MAE'],
+        'Tuned CV MAE': -res['mean_test_MAE'][i],
+        'Tuned CV MAE std': res['std_test_MAE'][i],
+        'Tuned train MAE': -res['mean_train_MAE'][i],
+        'Tuned CV R2': res['mean_test_R2'][i],
+        'Tuned CV MAPE': -100 * res['mean_test_MAPE'][i],
+        'Best parameters': model_params(search.best_params_),
+    })
+tuning_summary = pd.DataFrame(tuning_rows)
+tuning_summary['MAE improvement %'] = 100 * (1 - tuning_summary['Tuned CV MAE'] / tuning_summary['Default CV MAE'])
+
+display(tuning_summary.style.format({
+    'Default CV MAE': '{:,.0f}', 'Tuned CV MAE': '{:,.0f}', 'Tuned CV MAE std': '{:,.0f}',
+    'Tuned train MAE': '{:,.0f}', 'Tuned CV R2': '{:.3f}', 'Tuned CV MAPE': '{:.1f}%',
+    'MAE improvement %': '{:.1f}%',
+}).hide(axis='index'))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 26}]
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+
+ridge_curve = pd.DataFrame({
+    'alpha': ridge_search.cv_results_['param_regressor__model__alpha'].astype(float),
+    'Validation (CV)': -ridge_search.cv_results_['mean_test_MAE'],
+    'Training': -ridge_search.cv_results_['mean_train_MAE'],
+})
+for column, color in [('Training', '#9ecae1'), ('Validation (CV)', '#08519c')]:
+    axes[0].plot(ridge_curve['alpha'], ridge_curve[column], marker='o', markersize=4, label=column, color=color)
+axes[0].axvline(ridge_search.best_params_['regressor__model__alpha'], color='grey', linestyle='--', label='selected alpha')
+axes[0].set_xscale('log')
+axes[0].set_title('Ridge: MAE vs regularisation strength')
+axes[0].set_xlabel('alpha (log scale)')
+axes[0].set_ylabel('MAE (EGP)')
+axes[0].legend()
+
+tree_results = pd.DataFrame(tree_search.cv_results_)
+tree_results['depth'] = tree_results['param_regressor__model__max_depth'].map(lambda d: 'None' if d is None else str(d))
+tree_curve = tree_results.groupby('depth', sort=False).agg(
+    validation=('mean_test_MAE', 'max'), training=('mean_train_MAE', 'max')
+).mul(-1)
+depth_order = ['5', '10', '15', '20', '25', 'None']
+tree_curve = tree_curve.reindex(depth_order)
+axes[1].plot(depth_order, tree_curve['training'], marker='o', label='Training (best per depth)', color='#a1d99b')
+axes[1].plot(depth_order, tree_curve['validation'], marker='o', label='Validation (CV, best per depth)', color='#006d2c')
+axes[1].set_title('Decision tree: MAE vs maximum depth')
+axes[1].set_xlabel('max_depth')
+axes[1].set_ylabel('MAE (EGP)')
+axes[1].legend()
+
+for ax in axes:
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.0f}'))
+plt.tight_layout()
+save_figure(fig, 'tuning_curves.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 27}]
+FINAL_REGRESSORS = {
+    'Linear Regression': LinearRegression(),
+    'Ridge Regression': Ridge(random_state=RANDOM_STATE, **model_params(ridge_search.best_params_)),
+    'Decision Tree': DecisionTreeRegressor(random_state=RANDOM_STATE, **model_params(tree_search.best_params_)),
+    'Random Forest': RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1, **model_params(forest_search.best_params_)),
+}
+
+ablation_rows = []
+for model_name, regressor in FINAL_REGRESSORS.items():
+    row = {'Model': model_name}
+    for label, use_clusters in [('With clusters', True), ('Without clusters', False)]:
+        results = cross_validate(
+            build_model(clone(regressor), USE_LOG_TARGET[model_name], use_clusters=use_clusters),
+            X_train, y_train, cv=CV, scoring={'MAE': SCORING['MAE']},
+        )
+        row[f'CV MAE {label.lower()}'] = -results['test_MAE'].mean()
+    ablation_rows.append(row)
+
+kmeans_ablation = pd.DataFrame(ablation_rows)
+kmeans_ablation['Change from clusters (EGP)'] = (
+    kmeans_ablation['CV MAE with clusters'] - kmeans_ablation['CV MAE without clusters']
+)
+kmeans_ablation['Change %'] = 100 * kmeans_ablation['Change from clusters (EGP)'] / kmeans_ablation['CV MAE without clusters']
+display(kmeans_ablation.style.format({
+    'CV MAE with clusters': '{:,.0f}', 'CV MAE without clusters': '{:,.0f}',
+    'Change from clusters (EGP)': '{:+,.0f}', 'Change %': '{:+.2f}%',
+}).hide(axis='index'))
+USE_CLUSTERS = dict(zip(kmeans_ablation['Model'], kmeans_ablation['Change from clusters (EGP)'] < 0))
+print('Negative change = the K-Means cluster feature lowered (improved) the CV MAE.')
+for model_name, use_clusters in USE_CLUSTERS.items():
+    print(f'  {model_name:<18} -> {"keep" if use_clusters else "drop"} cluster feature')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 28}]
+DISPLAY_NAMES = {
+    'Linear Regression': 'Linear Regression',
+    'Ridge Regression': 'Ridge Regression (tuned)',
+    'Decision Tree': 'Decision Tree (tuned)',
+    'Random Forest': 'Random Forest (tuned)',
+}
+final_models = {'Median baseline': DummyRegressor(strategy='median').fit(X_train, y_train)}
+for model_name, regressor in FINAL_REGRESSORS.items():
+    final_models[DISPLAY_NAMES[model_name]] = build_model(
+        clone(regressor), USE_LOG_TARGET[model_name], use_clusters=USE_CLUSTERS[model_name]
+    ).fit(X_train, y_train)
+test_predictions = {name: model.predict(X_test) for name, model in final_models.items()}
+
+test_results = pd.DataFrame(
+    [{'Model': name, **regression_metrics(y_test, pred)} for name, pred in test_predictions.items()]
+).sort_values('MAE')
+display(test_results.style.format(
+    {'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'R2': '{:.3f}', 'MAPE': '{:.1f}%'}
+).hide(axis='index'))
+
+# CV MAE of each final configuration (with or without clusters, as chosen in Section 10).
+ablation_indexed = kmeans_ablation.set_index('Model')
+cv_mae = {
+    DISPLAY_NAMES[name]: ablation_indexed.loc[name, 'CV MAE with clusters' if USE_CLUSTERS[name] else 'CV MAE without clusters']
+    for name in FINAL_REGRESSORS
+}
+BEST_MODEL_NAME = min(cv_mae, key=cv_mae.get)
+print(f'Model selected by cross-validated MAE: {BEST_MODEL_NAME} (CV MAE {cv_mae[BEST_MODEL_NAME]:,.0f} EGP)')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 29}]
+plot_models = [name for name in final_models if name != 'Median baseline']
+fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+limits = (y_test.min() * 0.8, y_test.max() * 1.2)
+for ax, name in zip(axes.flat, plot_models):
+    metrics = regression_metrics(y_test, test_predictions[name])
+    ax.scatter(y_test, test_predictions[name], s=10, alpha=0.35, color='#3182bd')
+    ax.plot(limits, limits, color='#de2d26', linewidth=1, label='perfect prediction')
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xlim(limits)
+    ax.set_ylim(limits)
+    ax.set_title(f'{name}\nMAE {metrics["MAE"]:,.0f} EGP | R² {metrics["R2"]:.3f}')
+    ax.set_xlabel('Actual price (EGP, log scale)')
+    ax.set_ylabel('Predicted price (EGP, log scale)')
+    ax.legend(loc='upper left')
+plt.tight_layout()
+save_figure(fig, 'predicted_vs_actual.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 30}]
+band_edges = y_train.quantile([0, 0.2, 0.4, 0.6, 0.8, 1.0]).to_numpy().copy()  # writable copy
+band_edges[0], band_edges[-1] = -np.inf, np.inf
+band_labels = [
+    f'≤{band_edges[1] / 1e3:,.0f}k',
+    *[f'{lo / 1e3:,.0f}k–{hi / 1e3:,.0f}k' for lo, hi in zip(band_edges[1:-2], band_edges[2:-1])],
+    f'>{band_edges[-2] / 1e3:,.0f}k',
+]
+test_bands = pd.cut(y_test, bins=band_edges, labels=band_labels)
+
+band_rows = []
+for name in plot_models:
+    for band in band_labels:
+        mask = (test_bands == band).to_numpy()
+        band_rows.append({
+            'Model': name, 'Price band (EGP)': band, 'Listings': int(mask.sum()),
+            'MAE': mean_absolute_error(y_test[mask], test_predictions[name][mask]),
+            'MAPE': 100 * mean_absolute_percentage_error(y_test[mask], test_predictions[name][mask]),
+        })
+band_errors = pd.DataFrame(band_rows)
+display(
+    band_errors.pivot(index='Price band (EGP)', columns='Model', values='MAPE')
+    .reindex(band_labels)[plot_models]
+    .style.format('{:.1f}%').set_caption('Test MAPE by price band (bands are training-price quintiles)')
+)
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 31}]
+best_model = final_models[BEST_MODEL_NAME]
+importance = permutation_importance(
+    best_model, X_test, y_test, scoring='neg_mean_absolute_error',
+    n_repeats=5, random_state=RANDOM_STATE, n_jobs=-1,
+)
+importance_table = pd.DataFrame({
+    'Feature': X_test.columns,
+    'MAE increase (EGP)': importance.importances_mean,
+    'std': importance.importances_std,
+}).sort_values('MAE increase (EGP)', ascending=False)
+display(importance_table.style.format({'MAE increase (EGP)': '{:,.0f}', 'std': '{:,.0f}'}).hide(axis='index'))
+
+fig, ax = plt.subplots(figsize=(9, 4.5))
+ordered = importance_table.sort_values('MAE increase (EGP)')
+ax.barh(ordered['Feature'], ordered['MAE increase (EGP)'], xerr=ordered['std'], color='#31a354')
+ax.set_title(f'Permutation importance on the test set: {BEST_MODEL_NAME}')
+ax.set_xlabel('Increase in MAE when the column is shuffled (EGP)')
+ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.0f}'))
+plt.tight_layout()
+save_figure(fig, 'permutation_importance.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 32}]
+AI_SCRIPT = PROJECT_ROOT / 'AI_Baseline' / 'ai_baseline_script.py'
+
+with tempfile.TemporaryDirectory() as run_dir:
+    shutil.copy(CLEANED_DATA_PATH, Path(run_dir) / 'used_cars.csv')  # the file name the AI expects
+    start = time.perf_counter()
+    ai_run = subprocess.run([sys.executable, str(AI_SCRIPT)], cwd=run_dir,
+                            capture_output=True, text=True, check=True)
+
+print(f'AI script finished in {time.perf_counter() - start:,.0f}s without modification.\n')
+print(ai_run.stdout)
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 33}]
+AI_NUMERIC = ['year', 'km', 'km_per_year', 'transmission']
+AI_CATEGORICAL = ['brand', 'brand_model', 'fuel', 'governorate', 'area']
+listings_by_id = df.set_index('id')  # clean snapshot with its original columns
+
+
+def ai_features(ids: pd.Series, ref_year: int) -> pd.DataFrame:
+    """The AI script's feature engineering, applied to the listings in `ids`."""
+    d = listings_by_id.loc[ids].copy()
+    d['km'] = pd.to_numeric(d['km'].astype(str).str.replace(r'[^\d]', '', regex=True), errors='coerce')
+    d.loc[(d['km'] == 0) & (d['year'] < ref_year - 1), 'km'] = np.nan
+    d.loc[d['km'] > 1_000_000, 'km'] = np.nan
+    parts = d['city'].fillna('Unknown').astype(str).str.rsplit(',', n=1)
+    d['governorate'] = parts.str[-1].str.strip()
+    d['area'] = parts.str[0].str.strip()
+    d['brand'] = d['brand'].fillna('Unknown').astype(str).str.strip()
+    d['brand_model'] = d['brand'] + ' | ' + d['model'].fillna('Unknown').astype(str).str.strip()
+    d['km_per_year'] = d['km'] / (ref_year - d['year'] + 1).clip(lower=1)
+    for column in AI_CATEGORICAL:
+        d[column] = d[column].fillna('Unknown').astype(str).str.strip()
+    return d[AI_NUMERIC + AI_CATEGORICAL].reset_index(drop=True)
+
+
+AI_REF_YEAR = int(X_train['year'].max())
+ai_X_train = ai_features(id_train, AI_REF_YEAR)
+ai_X_test = ai_features(id_test, AI_REF_YEAR)
+
+# Rare-category merge, fitted on training counts only (as in the AI script).
+for column in AI_CATEGORICAL:
+    counts = ai_X_train[column].value_counts()
+    keep = counts[counts >= 5].index.tolist() + ['__rare__']
+    ai_X_train[column] = pd.Categorical(ai_X_train[column].where(ai_X_train[column].isin(keep), '__rare__'), categories=keep)
+    ai_X_test[column] = pd.Categorical(ai_X_test[column].where(ai_X_test[column].isin(keep), '__rare__'), categories=keep)
+
+# The AI's search space, unchanged.
+ai_search = RandomizedSearchCV(
+    lgb.LGBMRegressor(random_state=RANDOM_STATE, subsample_freq=1, n_jobs=1, verbose=-1),
+    param_distributions={
+        'objective': ['regression', 'regression_l1', 'huber'],
+        'n_estimators': randint(300, 2500),
+        'learning_rate': loguniform(0.01, 0.1),
+        'num_leaves': randint(15, 128),
+        'max_depth': [-1, 6, 8, 10, 12],
+        'min_child_samples': randint(5, 60),
+        'subsample': uniform(0.6, 0.4),
+        'colsample_bytree': uniform(0.5, 0.5),
+        'reg_alpha': loguniform(1e-3, 5),
+        'reg_lambda': loguniform(1e-3, 20),
+        'cat_smooth': uniform(1, 50),
+        'min_data_per_group': randint(5, 100),
+    },
+    n_iter=40, scoring='neg_mean_absolute_error', cv=CV,
+    random_state=RANDOM_STATE, n_jobs=-1, refit=True,
+)
+start = time.perf_counter()
+ai_search.fit(ai_X_train, np.log1p(y_train.to_numpy()))
+print(f'AI search: {time.perf_counter() - start:,.0f}s')
+print(f'  best params: { {k: (round(float(v), 4) if isinstance(v, float) else v) for k, v in ai_search.best_params_.items()} }')
+
+# Cross-validate the tuned configuration on the shared folds, with errors in EGP.
+ai_cv = cross_validate(
+    TransformedTargetRegressor(regressor=clone(ai_search.best_estimator_), func=np.log1p, inverse_func=np.expm1),
+    ai_X_train, y_train, cv=CV, scoring=SCORING,
+)
+ai_cv_summary = summarise_cv(ai_cv)
+ai_test_pred = np.expm1(ai_search.best_estimator_.predict(ai_X_test))
+ai_test = regression_metrics(y_test, ai_test_pred)
+
+per_fold = pd.DataFrame({'fold': range(1, CV_FOLDS + 1),
+                         'MAE (EGP)': -ai_cv['test_MAE'], 'MAPE %': -100 * ai_cv['test_MAPE']})
+display(per_fold.style.format({'MAE (EGP)': '{:,.0f}', 'MAPE %': '{:.1f}'}).hide(axis='index')
+        .set_caption('AI LightGBM: cross-validation scores per fold'))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 34}]
+comparison = test_results.set_index('Model').copy()
+comparison['CV MAE'] = pd.Series(cv_mae)
+comparison.loc['AI baseline: LightGBM (Claude Opus 5.5)'] = {**ai_test, 'CV MAE': ai_cv_summary['MAE']}
+comparison = comparison.sort_values('CV MAE', na_position='last')
+display(comparison.reset_index().style.format(
+    {'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'R2': '{:.3f}', 'MAPE': '{:.1f}%', 'CV MAE': '{:,.0f}'}, na_rep='-'
+).hide(axis='index').set_caption('Test-set scores and CV MAE (EGP)'))
+
+ai_gain_cv = cv_mae[BEST_MODEL_NAME] - ai_cv_summary['MAE']
+print(f'CV MAE: AI LightGBM is {ai_gain_cv:,.0f} EGP lower than {BEST_MODEL_NAME} '
+      f'(fold std of the AI model: {ai_cv_summary["MAE_std"]:,.0f} EGP).')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 35}]
+key_columns = [c for c in df.columns if c not in ('id', 'fingerprint')]
+row_hash = pd.Series(pd.util.hash_pandas_object(df[key_columns], index=False).to_numpy(), index=df['id'])
+city_text = df['city'].astype(str)
+ai_governorates = city_text.str.rsplit(',', n=1).str[-1].str.strip()
+
+assumption_checks = pd.DataFrame([
+    ('Listings identical to another listing in every field except id/fingerprint',
+     int(row_hash.duplicated().sum())),
+    ('Test listings with an identical twin in the training set',
+     int(row_hash.loc[id_test].isin(set(row_hash.loc[id_train])).sum())),
+    ('City values with no comma, so the AI sets area = governorate',
+     int((~city_text.str.contains(',')).sum())),
+    ('Distinct "governorate" values produced by the AI split', ai_governorates.nunique()),
+    ('Governorate values that are car names (e.g. "Honda City 2005")',
+     int(ai_governorates.str.startswith('Honda City').sum())),
+    ('Listings with model year 2027 (kept by the AI, removed in Section 4)', int((df['year'] > MAX_YEAR).sum())),
+    ('Listings priced below 30,000 EGP (removed by the AI, kept in Section 4)', int((cars['price'] < 30_000).sum())),
+    ('Zero-km listings in the modelling data (AI treats most as missing)', int((cars['mileage_km'] == 0).sum())),
+], columns=['Check', 'Count'])
+display(assumption_checks.style.hide(axis='index'))
+display(ai_governorates.value_counts().rename('listings').to_frame().T)
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 36}]
+best_test = test_results.set_index('Model').loc[BEST_MODEL_NAME]
+baseline_test = test_results.set_index('Model').loc['Median baseline']
+target_lines = '\n'.join(
+    f'  - {name}: **{"log" if log else "raw"} price**' for name, log in USE_LOG_TARGET.items()
+)
+display(Markdown(f'''### Key results
+
+- Modelling data: **{len(cars):,} listings** after validation ({len(X_train):,} train / {len(X_test):,} test), seed {RANDOM_STATE}.
+- K-Means on scaled year and mileage selected **k = {N_CLUSTERS}** (highest silhouette). The cluster feature was kept for: {', '.join(n for n, keep in USE_CLUSTERS.items() if keep) or 'none'}.
+- Target chosen by baseline CV MAE:
+{target_lines}
+- Selected model (lowest CV MAE): **{BEST_MODEL_NAME}**, with CV MAE {cv_mae[BEST_MODEL_NAME]:,.0f} EGP.
+- On the held-out test set it achieves **MAE {best_test["MAE"]:,.0f} EGP**, RMSE {best_test["RMSE"]:,.0f} EGP, R² {best_test["R2"]:.3f}, MAPE {best_test["MAPE"]:.1f}%. The median-price baseline scores MAE {baseline_test["MAE"]:,.0f} EGP and R² {baseline_test["R2"]:.3f}.
+- The most important input by permutation importance is **`{importance_table.iloc[0]["Feature"]}`**.
+- The AI baseline (LightGBM written by Claude Opus 5.5) scores CV MAE {ai_cv_summary["MAE"]:,.0f} EGP and test MAE {ai_test['MAE']:,.0f} EGP on the same split, the lowest of every model here, so it is the recommended model.
+'''))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={\texttt{Scraper/hatla2ee\_scraper.py}}]
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+
+
+BASE_URL = "https://eg.hatla2ee.com/en/car/search"
+FUEL_TYPES = ["gas", "diesel", "natural gas", "electric", "hybrid"]
+PROPERTIES = ["brand", "model", "color", "class", "km", "city"]
+FUEL_LABELS = {"gas", "diesel", "natural gas", "electric", "hybrid"}
+TRANSMISSIONS = {"automatic", "manual"}
+REQUEST_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/128.0.0.0 Safari/537.36"
+    ),
+}
+
+
+def _clean_text(value: str | None) -> str:
+    return value.strip() if value else ""
+
+
+def _output_path(output_dir: str, snapshot_date: str | None = None) -> Path:
+    """Return the date-versioned raw-data path for a collection run."""
+    if snapshot_date is None:
+        snapshot_date = date.today().isoformat()
+    else:
+        # Validate the naming date early and keep every output ISO sortable.
+        date.fromisoformat(snapshot_date)
+
+    file_name = f"{snapshot_date}_used_cars_raw.csv"
+    path = Path(output_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path / file_name
+
+
+def _checkpoint_path(output_path: Path) -> Path:
+    return output_path.with_suffix(".checkpoint.json")
+
+
+def _load_seen_ids(output_path: Path) -> set[str]:
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        return set()
+
+    try:
+        existing = pd.read_csv(output_path, usecols=["id"])
+    except Exception:
+        return set()
+
+    return set(existing["id"].astype(str))
+
+
+def _load_checkpoint(checkpoint_path: Path) -> dict:
+    if not checkpoint_path.exists():
+        return {"fuel_index": 0, "page": 1}
+
+    try:
+        return json.loads(checkpoint_path.read_text())
+    except Exception:
+        return {"fuel_index": 0, "page": 1}
+
+
+def _save_checkpoint(checkpoint_path: Path, fuel_index: int, page: int) -> None:
+    checkpoint_path.write_text(json.dumps({"fuel_index": fuel_index, "page": page}))
+
+
+def _append_rows(output_path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+
+    frame = pd.DataFrame(rows)
+    write_header = not output_path.exists() or output_path.stat().st_size == 0
+    frame.to_csv(output_path, mode="a", header=write_header, index=False)
+
+
+def get_page(session: requests.Session, url: str) -> BeautifulSoup:
+    response = session.get(url, timeout=30)
+    if response.status_code == requests.codes.forbidden:
+        ray_id = response.headers.get("cf-ray", "unknown")
+        raise RuntimeError(
+            "Hatla2ee/Cloudflare rejected this request (HTTP 403; "
+            f"Ray ID: {ray_id}). The site must allow this session or IP "
+            "before scraping can continue."
+        )
+    response.raise_for_status()
+    return BeautifulSoup(response.text, "html.parser")
+
+
+def _pages_count(soup: BeautifulSoup) -> int:
+    pagination = soup.select_one('nav[aria-label="pagination"]')
+    if pagination is None:
+        return 1
+
+    page_numbers = []
+    for link in pagination.select('a[href*="page="]'):
+        href = str(link.get("href"))
+        match = re.search(r"[?&]page=(\d+)", href)
+        if match:
+            page_numbers.append(int(match.group(1)))
+
+    return max(page_numbers, default=1)
+
+
+def _parse_listing(card: BeautifulSoup, fuel: str) -> dict | None:
+    link = card.select_one('a[href^="/en/car/"]')
+    if link is None:
+        return None
+
+    car_link = str(link.get("href"))
+    car_id_match = re.search(r"/en/car/[^/]+/[^/]+/(\d+)$", car_link)
+    if car_id_match is None:
+        return None
+
+    detail = card.select_one('div.flex.flex-col.flex-1')
+    if detail is None:
+        return None
+
+    raw_text = " ".join(_clean_text(item) for item in detail.stripped_strings)
+    if "EGP" not in raw_text:
+        return None
+
+    title_tag = detail.find("a")
+    title = _clean_text(title_tag.get_text(" ", strip=True) if title_tag else None)
+    year_match = re.search(r"(19\d{2}|20\d{2})", title)
+    year = year_match.group(1) if year_match else ""
+
+    tokens = [_clean_text(token) for token in detail.stripped_strings]
+    tokens = [token for token in tokens if token]
+
+    km = next((token for token in tokens if "KM" in token.upper()), "")
+
+    transmission_token = next((token for token in tokens if token.lower() in TRANSMISSIONS), "")
+    automatic = 1 if transmission_token.lower() == "automatic" else 0
+
+    fuel_token = next((token for token in tokens if token.lower() in FUEL_LABELS), fuel)
+
+    price_match = re.search(r"([\d,]+)\s*EGP", raw_text)
+    if price_match is None:
+        return None
+    price = price_match.group(1).replace(",", "")
+
+    location_tag = detail.select_one('a[href*="/city/"]')
+    city = _clean_text(location_tag.get_text(" ", strip=True) if location_tag else "")
+
+    brand_tag = None
+    model_tag = None
+    for anchor in detail.select('a[href^="/en/car/"]'):
+        href = str(anchor.get("href"))
+        if brand_tag is None and re.fullmatch(r"/en/car/[^/]+$", href):
+            brand_tag = anchor
+        elif model_tag is None and "/city/" not in href and re.fullmatch(r"/en/car/[^/]+/[^/]+$", href):
+            model_tag = anchor
+
+    brand = ""
+    model = ""
+    if brand_tag is not None:
+        brand = _clean_text(brand_tag.get_text(" ", strip=True))
+
+    if model_tag is not None:
+        model = _clean_text(model_tag.get_text(" ", strip=True))
+
+    car_id = car_id_match.group(1)
+    keys = ["id", "title", "year", "ad_date", "transmission", "price", "fingerprint", "fuel"] + PROPERTIES
+    values = [car_id, title, year, "", automatic, price, f"{car_id}-{price}", fuel_token, brand, model, "", "", km, city]
+    return dict(zip(keys, values))
+
+
+def scrape_cars(output_dir: str = "cars_raw_data", snapshot_date: str | None = None) -> Path:
+    session = requests.Session()
+    session.headers.update(REQUEST_HEADERS)
+    output_path = _output_path(output_dir, snapshot_date)
+    checkpoint_path = _checkpoint_path(output_path)
+    checkpoint = _load_checkpoint(checkpoint_path)
+    seen_ids = _load_seen_ids(output_path)
+    start_fuel_index = int(checkpoint.get("fuel_index", 0))
+    start_page = int(checkpoint.get("page", 1))
+    total_saved = len(seen_ids)
+
+    for index, fuel in enumerate(FUEL_TYPES[start_fuel_index:], start=start_fuel_index):
+        page_start = start_page if index == start_fuel_index else 1
+        url = f"{BASE_URL}?fuel={index + 1}&page={page_start}"
+        soup = get_page(session, url)
+        pages_no = _pages_count(soup)
+
+        for page in range(page_start, pages_no + 1):
+            if page != page_start:
+                url = f"{BASE_URL}?fuel={index + 1}&page={page}"
+                soup = get_page(session, url)
+            car_list = soup.find_all(attrs={"class": "newCarListUnit_data_wrap"})
+            if not car_list:
+                car_list = soup.select('div[data-slot="card"]')
+
+            page_rows: list[dict] = []
+
+            for child in car_list:
+                car_info = _parse_listing(child, fuel)
+                if car_info is None:
+                    continue
+
+                if car_info["id"] in seen_ids:
+                    continue
+
+                seen_ids.add(car_info["id"])
+                page_rows.append(car_info)
+                total_saved += 1
+                print(total_saved)
+
+            _append_rows(output_path, page_rows)
+
+            if page < pages_no:
+                _save_checkpoint(checkpoint_path, index, page + 1)
+            else:
+                _save_checkpoint(checkpoint_path, index + 1, 1)
+
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
+
+    return output_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Scrape Hatla2ee used car listings into CSV.")
+    parser.add_argument("--output-dir", default="cars_raw_data", help="Directory to write the CSV file")
+    parser.add_argument(
+        "--snapshot-date",
+        help="Collection date in YYYY-MM-DD format (defaults to today)",
+    )
+    parser.add_argument("--reset", action="store_true", help="Ignore any saved checkpoint and start over")
+    args = parser.parse_args()
+
+    output_path = _output_path(args.output_dir, args.snapshot_date)
+    checkpoint_path = _checkpoint_path(output_path)
+
+    if args.reset:
+        if output_path.exists():
+            output_path.unlink()
+        if checkpoint_path.exists():
+            checkpoint_path.unlink()
+
+    final_path = scrape_cars(args.output_dir, args.snapshot_date)
+    saved_rows = 0
+    if final_path.exists() and final_path.stat().st_size > 0:
+        saved_rows = len(pd.read_csv(final_path))
+    print(f"Saved {saved_rows} cars to {final_path}")
+
+
+if __name__ == "__main__":
+    main()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={\texttt{Scraper/clean\_used\_cars\_csv.py}}]
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import pandas as pd
+
+
+DEFAULT_COLUMNS = [
+    "id",
+    "title",
+    "year",
+    "ad_date",
+    "transmission",
+    "price",
+    "fingerprint",
+    "fuel",
+    "brand",
+    "model",
+    "color",
+    "class",
+    "km",
+    "city",
+]
+
+
+def _read_cars_csv(path: Path) -> pd.DataFrame:
+    if not path.exists() or path.stat().st_size == 0:
+        raise ValueError(f"Raw cars CSV is missing or empty: {path}")
+
+    first_line = path.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+    columns_in_file = [part.strip() for part in first_line.split(",")]
+
+    if columns_in_file == DEFAULT_COLUMNS:
+        return pd.read_csv(path)
+
+    return pd.read_csv(path, header=None, names=DEFAULT_COLUMNS)
+
+
+def clean_cars(input_path: Path, output_path: Path) -> pd.DataFrame:
+    """Normalize a scraped cars CSV and remove duplicate listings.
+
+    This intentionally retains every car regardless of price, transmission,
+    fuel, or any other listing attribute so the result can be used as a full
+    training corpus.
+    """
+    df = _read_cars_csv(input_path)
+
+    df = df.drop_duplicates()
+
+    if "fingerprint" in df.columns:
+        df = df.drop_duplicates(subset=["fingerprint"])
+    elif "id" in df.columns:
+        df = df.drop_duplicates(subset=["id"])
+
+    df = df.reset_index(drop=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(output_path, index=False)
+    return df
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Clean a Hatla2ee cars CSV.")
+    parser.add_argument("input", type=Path, help="Path to the raw CSV")
+    parser.add_argument("output", type=Path, help="Path to the cleaned CSV")
+    args = parser.parse_args()
+
+    cleaned = clean_cars(input_path=args.input, output_path=args.output)
+    print(f"Saved {len(cleaned)} rows to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
+\end{lstlisting}
+

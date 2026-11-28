@@ -48,6 +48,7 @@
 }
 
 \lstset{style=mystyle}
+\lstset{inputencoding=utf8, extendedchars=true, literate={²}{{\textsuperscript{2}}}1 {×}{{$\times$}}1 {–}{{--}}1 {≤}{{$\leq$}}1 {≈}{{$\approx$}}1}
 \renewcommand{\lstlistingname}{Snippet}
 \renewcommand{\lstlistlistingname}{Snippets}
 \def\lstlistingautorefname{Snippet}
@@ -116,10 +117,15 @@
 			\emph{TKH Student ID:} \\
 			2300632									% Your Student Number
 		\end{flushright}
-	\end{minipage}\\
-	
-	
- 
+	\end{minipage}\\[1.5 cm]
+
+	\begin{flushleft} \large
+		\textbf{GitHub repository (notebook, data and source code):}\\
+		\url{https://github.com/yassienE4/MachineLearningCW}\\[0.4 cm]
+		\textbf{Dataset source:}\\
+		\url{https://eg.hatla2ee.com/en/car/search}
+	\end{flushleft}
+
 	\vfill
 	
 \end{titlepage}
@@ -143,5 +149,14 @@
 \pagenumbering{arabic}
 \hypersetup{pageanchor=true}
 \input{content.tex}
+
+\clearpage
+\appendix
+\setcounter{section}{1} % the brief names the appendices B and C
+\lstset{basicstyle=\ttfamily\scriptsize, numbers=none}
+\input{appendix/appendix_b.tex}
+\clearpage
+\lstset{breakatwhitespace=true}
+\input{appendix/appendix_c.tex}
 
 \end{document}
