@@ -124,12 +124,14 @@ Gradient boosting (tuned) & 174,644 & 176,337 & $-$0.96\% \\
 \subsection{Testing the diagnosed fixes}
 Milestone 2 diagnosed two problems without testing a fix (Table~\ref{tab:fixes}). Setting 0 km on cars over one year old to missing significantly lowered the CV MAE of Ridge and linear regression by 0.9\%. It raised the error of boosting and the single tree, which can isolate 0 km with a split.
 
-$\exp$ of a predicted log-mean returns roughly the conditional median, which under-predicts the mean price. Duan's smearing~\citep{duan1983} multiplies each prediction by the mean of $\exp(\text{residual})$ on the training fold, 1.022 for Ridge. It lowered RMSE but not MAE, because a median-type prediction minimises absolute error. Both fixes are reported as ablations, so every model in Section~\ref{sec:test} uses one pipeline.
+Back-transforming a predicted log-mean with $\exp$ returns roughly the conditional median, which under-predicts the mean price. Duan's smearing~\citep{duan1983} multiplies each prediction by the mean of $\exp(\text{residual})$ on the training fold, 1.022 for Ridge. It lowered RMSE but not MAE, because a median-type prediction minimises absolute error. Both fixes are reported as ablations, so every model in Section~\ref{sec:test} uses one pipeline.
 
 \begin{table}[H]
 \centering
 \caption{Diagnosed fixes: 5-fold CV error (EGP) before $\rightarrow$ after, with corrected paired t-test p-values.}
 \label{tab:fixes}
+\small
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{llrrr}
 \toprule
 Fix & Model & CV MAE & CV RMSE & $p$ \\
@@ -148,6 +150,8 @@ Smearing & Gradient boosting & 174,644 $\rightarrow$ 175,194 & 588,443 $\rightar
 \centering
 \caption{Final configurations on the held-out test set (2,858 listings), with 5-fold CV MAE $\pm$ one standard deviation across folds.}
 \label{tab:test}
+\small
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{lrrrrr}
 \toprule
 Model & MAE & RMSE & $R^2$ & MAPE & CV MAE \\
@@ -200,6 +204,8 @@ Claude Opus 5.5 was given the same problem in a separate session with no access 
 \centering
 \caption{AI baseline against my best models, on the same training set, folds, and test set (EGP).}
 \label{tab:ai}
+\small
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{lrrrrr}
 \toprule
 Model & CV MAE & MAE & RMSE & $R^2$ & MAPE \\
