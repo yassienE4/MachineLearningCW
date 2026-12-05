@@ -3,7 +3,7 @@
 Predicting the advertised price (EGP) of used cars in Egypt, as a regression problem.
 
 - **Dataset source:** listings scraped from Hatla2ee, https://eg.hatla2ee.com/en/car/search
-- **Dataset files:** `Data/raw/` (scraper output) and `Data/clean/` (de-duplicated). The results use the `2026-10-13` snapshot. The `2026-05-25` snapshot is an earlier scrape kept for reference.
+- **Dataset files:** `Data/raw/` (scraper output) and `Data/clean/` (exact duplicate rows and fingerprints removed; the notebook also removes listings re-posted under a new ID). The results use the `2026-10-13` snapshot. The `2026-05-25` snapshot is an earlier scrape kept for reference.
 - **Notebook:** [`Notebooks/used_car_price_prediction.ipynb`](Notebooks/used_car_price_prediction.ipynb), the end-to-end pipeline: data collection, EDA, preprocessing, K-Means feature engineering, model training, hyperparameter tuning, evaluation, and the AI baseline comparison.
 
 ```
@@ -29,7 +29,7 @@ Predicting the advertised price (EGP) of used cars in Egypt, as a regression pro
 
 ## Running the notebook
 
-Python 3.13 with pandas, numpy, scikit-learn, scipy, matplotlib, seaborn and lightgbm (on macOS LightGBM also needs `brew install libomp`). The notebook reloads the archived snapshot by default (`RUN_SCRAPER = False`), so it never scrapes the site again unless you change that flag.
+Python 3.13 with pandas, numpy, scikit-learn (1.4 or newer), scipy, matplotlib, seaborn and lightgbm (on macOS LightGBM also needs `brew install libomp`). The notebook reloads the archived snapshot by default (`RUN_SCRAPER = False`), so it never scrapes the site again unless you change that flag.
 
 ## Personalisation
 

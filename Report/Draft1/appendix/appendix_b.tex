@@ -17,13 +17,13 @@ import pandas as pd
 import lightgbm as lgb
 import seaborn as sns
 from IPython.display import Markdown, display
-from scipy.stats import loguniform, randint, uniform
+from scipy.stats import loguniform, randint, t as student_t, uniform
 
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.dummy import DummyRegressor
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LinearRegression, Ridge
@@ -35,7 +35,7 @@ from sklearn.model_selection import (
     GridSearchCV, KFold, RandomizedSearchCV, cross_validate, train_test_split,
 )
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler, TargetEncoder
 from sklearn.tree import DecisionTreeRegressor
 
 sns.set_theme(style='whitegrid', context='notebook')
@@ -448,6 +448,14 @@ display(cleaning_audit)
 
 cleaned = working.loc[valid_rows].copy()
 print(f'Rows retained after numeric validation: {len(cleaned):,} ({len(cleaned) / len(working):.1%} of input).')
+
+# Repeated listings: identical in every field except the listing identifiers.
+DUPLICATE_KEY_COLUMNS = [c for c in df.columns if c not in ('id', 'fingerprint')]
+cleaned = cleaned.sort_values('id')
+repeated = cleaned.duplicated(subset=DUPLICATE_KEY_COLUMNS, keep='first')
+cleaned = cleaned.loc[~repeated].copy()
+print(f'Repeated listings removed (same car re-posted under a new id): {repeated.sum():,}')
+print(f'Rows retained for modelling: {len(cleaned):,}')
 \end{lstlisting}
 
 \begin{lstlisting}[language=Python, caption={Notebook code cell 14}]
@@ -657,6 +665,31 @@ plt.show()
 \end{lstlisting}
 
 \begin{lstlisting}[language=Python, caption={Notebook code cell 19}]
+LOW_CARDINALITY = ['transmission', 'fuel', 'brand', 'governorate']  # native categories for boosting
+HIGH_CARDINALITY = ['model']                                           # target-encoded for boosting
+
+
+def build_boosting_preprocessor(use_clusters: bool = True) -> ColumnTransformer:
+    """Encoding for HistGradientBoosting: numeric passthrough (NaN is handled natively),
+    ordinal codes for the low-cardinality categories, and target encoding for `model`."""
+    transformers = [
+        ('numeric', 'passthrough', NUMERIC_FEATURES),
+        ('categorical', OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=np.nan,
+                                       encoded_missing_value=np.nan), LOW_CARDINALITY),
+        ('model_target', TargetEncoder(random_state=RANDOM_STATE), HIGH_CARDINALITY),
+    ]
+    if use_clusters:
+        transformers.append(('kmeans', Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('clusters', KMeansClusterFeatures(n_clusters=N_CLUSTERS)),
+        ]), CLUSTER_FEATURES))
+    return ColumnTransformer(transformers, remainder='drop')
+
+
+# Column positions of the native categories in the boosting preprocessor's output.
+BOOSTING_CATEGORICAL = list(range(len(NUMERIC_FEATURES), len(NUMERIC_FEATURES) + len(LOW_CARDINALITY)))
+
+
 def build_preprocessor(use_clusters: bool = True) -> ColumnTransformer:
     transformers = [
         ('numeric', Pipeline([
@@ -678,7 +711,11 @@ def build_preprocessor(use_clusters: bool = True) -> ColumnTransformer:
 
 def build_model(regressor, log_target: bool, use_clusters: bool = True) -> TransformedTargetRegressor:
     """Preprocessing + regressor, optionally trained on log(price). Predictions are always in EGP."""
-    pipeline = Pipeline([('preprocess', build_preprocessor(use_clusters)), ('model', regressor)])
+    if isinstance(regressor, HistGradientBoostingRegressor):
+        preprocessor = build_boosting_preprocessor(use_clusters)
+    else:
+        preprocessor = build_preprocessor(use_clusters)
+    pipeline = Pipeline([('preprocess', preprocessor), ('model', regressor)])
     if log_target:
         return TransformedTargetRegressor(regressor=pipeline, func=np.log, inverse_func=np.exp)
     return TransformedTargetRegressor(regressor=pipeline)  # identity transform = raw price
@@ -716,6 +753,25 @@ def regression_metrics(y_true, y_pred) -> dict:
     }
 
 
+def corrected_paired_ttest(scores_a, scores_b, n_train: int, n_test: int) -> tuple[float, float]:
+    """Nadeau and Bengio's corrected resampled t-test on per-fold scores from the same folds.
+
+    The training sets of different CV folds overlap, so the fold scores are correlated and a plain
+    paired t-test is too optimistic. The correction inflates the variance by n_test / n_train.
+    Returns (t statistic, two-sided p-value).
+    """
+    diff = np.asarray(scores_a) - np.asarray(scores_b)
+    k = len(diff)
+    variance = diff.var(ddof=1)
+    if variance == 0:
+        return 0.0, 1.0
+    t_stat = diff.mean() / np.sqrt((1 / k + n_test / n_train) * variance)
+    return t_stat, 2 * student_t.sf(abs(t_stat), df=k - 1)
+
+
+FOLD_TRAIN_SIZE = len(X_train) * (CV_FOLDS - 1) // CV_FOLDS
+FOLD_TEST_SIZE = len(X_train) - FOLD_TRAIN_SIZE
+
 feature_count = build_preprocessor().fit(X_train).transform(X_train.head()).shape[1]
 print(f'Encoded feature count (with {N_CLUSTERS} cluster columns): {feature_count:,}')
 \end{lstlisting}
@@ -726,6 +782,8 @@ BASELINE_MODELS = {
     'Ridge Regression': Ridge(random_state=RANDOM_STATE),
     'Decision Tree': DecisionTreeRegressor(random_state=RANDOM_STATE),
     'Random Forest': RandomForestRegressor(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1),
+    'Gradient Boosting': HistGradientBoostingRegressor(
+        categorical_features=BOOSTING_CATEGORICAL, early_stopping=False, random_state=RANDOM_STATE),
 }
 
 baseline_rows = []
@@ -803,9 +861,10 @@ ridge_search = run_search(GridSearchCV(
 tree_search = run_search(GridSearchCV(
     build_model(DecisionTreeRegressor(random_state=RANDOM_STATE), USE_LOG_TARGET['Decision Tree']),
     param_grid={
-        'regressor__model__max_depth': [5, 10, 15, 20, 25, None],
+        'regressor__model__max_depth': [5, 10, 15, 20, 25, 30, None],
         'regressor__model__min_samples_split': [2, 10, 20],
         'regressor__model__min_samples_leaf': [1, 2, 5, 10, 20],
+        'regressor__model__ccp_alpha': [0.0, 1e7, 1e8, 1e9, 1e10],
     },
     cv=CV, scoring=SCORING, refit=PRIMARY_METRIC, n_jobs=-1, return_train_score=True,
 ), 'Decision tree (GridSearchCV)')
@@ -827,7 +886,28 @@ forest_search = run_search(RandomizedSearchCV(
 \end{lstlisting}
 
 \begin{lstlisting}[language=Python, caption={Notebook code cell 25}]
-SEARCHES = {'Ridge Regression': ridge_search, 'Decision Tree': tree_search, 'Random Forest': forest_search}
+boosting_search = run_search(RandomizedSearchCV(
+    build_model(
+        HistGradientBoostingRegressor(categorical_features=BOOSTING_CATEGORICAL, early_stopping=False,
+                                      random_state=RANDOM_STATE),
+        USE_LOG_TARGET['Gradient Boosting'],
+    ),
+    param_distributions={
+        'regressor__model__learning_rate': loguniform(0.01, 0.3),
+        'regressor__model__max_iter': randint(100, 1001),
+        'regressor__model__max_leaf_nodes': randint(8, 128),
+        'regressor__model__min_samples_leaf': randint(5, 60),
+        'regressor__model__l2_regularization': loguniform(1e-3, 10),
+        'regressor__model__max_features': uniform(0.4, 0.6),
+    },
+    n_iter=40, cv=CV, scoring=SCORING, refit=PRIMARY_METRIC, n_jobs=-1,
+    return_train_score=True, random_state=RANDOM_STATE,
+), 'Gradient boosting (RandomizedSearchCV)')
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 26}]
+SEARCHES = {'Ridge Regression': ridge_search, 'Decision Tree': tree_search, 'Random Forest': forest_search,
+            'Gradient Boosting': boosting_search}
 
 tuning_rows = []
 for model_name, search in SEARCHES.items():
@@ -854,7 +934,7 @@ display(tuning_summary.style.format({
 }).hide(axis='index'))
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 26}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 27}]
 fig, axes = plt.subplots(1, 2, figsize=(16, 5))
 
 ridge_curve = pd.DataFrame({
@@ -876,7 +956,7 @@ tree_results['depth'] = tree_results['param_regressor__model__max_depth'].map(la
 tree_curve = tree_results.groupby('depth', sort=False).agg(
     validation=('mean_test_MAE', 'max'), training=('mean_train_MAE', 'max')
 ).mul(-1)
-depth_order = ['5', '10', '15', '20', '25', 'None']
+depth_order = ['5', '10', '15', '20', '25', '30', 'None']
 tree_curve = tree_curve.reindex(depth_order)
 axes[1].plot(depth_order, tree_curve['training'], marker='o', label='Training (best per depth)', color='#a1d99b')
 axes[1].plot(depth_order, tree_curve['validation'], marker='o', label='Validation (CV, best per depth)', color='#006d2c')
@@ -892,15 +972,19 @@ save_figure(fig, 'tuning_curves.png')
 plt.show()
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 27}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 28}]
 FINAL_REGRESSORS = {
     'Linear Regression': LinearRegression(),
     'Ridge Regression': Ridge(random_state=RANDOM_STATE, **model_params(ridge_search.best_params_)),
     'Decision Tree': DecisionTreeRegressor(random_state=RANDOM_STATE, **model_params(tree_search.best_params_)),
     'Random Forest': RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1, **model_params(forest_search.best_params_)),
+    'Gradient Boosting': HistGradientBoostingRegressor(
+        categorical_features=BOOSTING_CATEGORICAL, early_stopping=False, random_state=RANDOM_STATE,
+        **model_params(boosting_search.best_params_)),
 }
 
 ablation_rows = []
+fold_mae = {}  # (model, use_clusters) -> MAE on each of the 5 folds, reused for the t-tests in Section 12
 for model_name, regressor in FINAL_REGRESSORS.items():
     row = {'Model': model_name}
     for label, use_clusters in [('With clusters', True), ('Without clusters', False)]:
@@ -908,6 +992,7 @@ for model_name, regressor in FINAL_REGRESSORS.items():
             build_model(clone(regressor), USE_LOG_TARGET[model_name], use_clusters=use_clusters),
             X_train, y_train, cv=CV, scoring={'MAE': SCORING['MAE']},
         )
+        fold_mae[(model_name, use_clusters)] = -results['test_MAE']
         row[f'CV MAE {label.lower()}'] = -results['test_MAE'].mean()
     ablation_rows.append(row)
 
@@ -926,12 +1011,92 @@ for model_name, use_clusters in USE_CLUSTERS.items():
     print(f'  {model_name:<18} -> {"keep" if use_clusters else "drop"} cluster feature')
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 28}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 29}]
+ZERO_KM_CUTOFF_YEAR = MAX_YEAR - 1  # cars older than one model year cannot genuinely have 0 km
+
+
+def zero_km_as_missing(features: pd.DataFrame) -> pd.DataFrame:
+    """Treat 0 km on cars older than one model year as a missing reading (row-wise, so no leakage)."""
+    fixed = features.copy()
+    fixed['mileage_km'] = fixed['mileage_km'].astype(float)  # nullable Int64 would store pd.NA
+    fixed.loc[fixed['mileage_km'].eq(0) & fixed['year'].lt(ZERO_KM_CUTOFF_YEAR), 'mileage_km'] = np.nan
+    return fixed
+
+
+X_train_zero_fixed = zero_km_as_missing(X_train)
+print(f'Training listings with 0 km set to missing: {X_train_zero_fixed["mileage_km"].isna().sum():,} '
+      f'of {X_train["mileage_km"].eq(0).sum():,} zero-km listings')
+
+zero_km_rows = []
+for model_name, regressor in FINAL_REGRESSORS.items():
+    use_clusters = USE_CLUSTERS[model_name]
+    results = cross_validate(
+        build_model(clone(regressor), USE_LOG_TARGET[model_name], use_clusters=use_clusters),
+        X_train_zero_fixed, y_train, cv=CV, scoring={'MAE': SCORING['MAE']},
+    )
+    fixed_folds = -results['test_MAE']
+    current_folds = fold_mae[(model_name, use_clusters)]
+    _, p_value = corrected_paired_ttest(fixed_folds, current_folds, FOLD_TRAIN_SIZE, FOLD_TEST_SIZE)
+    zero_km_rows.append({
+        'Model': model_name, 'CV MAE (0 km kept)': current_folds.mean(),
+        'CV MAE (0 km as missing)': fixed_folds.mean(),
+        'Change %': 100 * (fixed_folds.mean() / current_folds.mean() - 1), 'p-value': p_value,
+    })
+zero_km_ablation = pd.DataFrame(zero_km_rows)
+display(zero_km_ablation.style.format({
+    'CV MAE (0 km kept)': '{:,.0f}', 'CV MAE (0 km as missing)': '{:,.0f}',
+    'Change %': '{:+.2f}%', 'p-value': '{:.3f}',
+}).hide(axis='index').set_caption('Zero mileage as missing: CV MAE (EGP), corrected paired t-test'))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 30}]
+def cross_validate_smearing(model_name: str) -> pd.DataFrame:
+    """Cross-validate a log-target model with and without Duan's smearing correction."""
+    rows = []
+    for fold, (train_idx, valid_idx) in enumerate(CV.split(X_train), start=1):
+        X_fit, y_fit = X_train.iloc[train_idx], y_train.iloc[train_idx]
+        X_val, y_val = X_train.iloc[valid_idx], y_train.iloc[valid_idx]
+        model = build_model(clone(FINAL_REGRESSORS[model_name]), True,
+                            use_clusters=USE_CLUSTERS[model_name]).fit(X_fit, y_fit)
+        log_residuals = np.log(y_fit.to_numpy()) - model.regressor_.predict(X_fit)
+        smearing_factor = np.exp(log_residuals).mean()
+        plain = model.predict(X_val)
+        for label, prediction in [('exp only', plain), ('exp × smearing', plain * smearing_factor)]:
+            rows.append({'Model': model_name, 'Back-transform': label, 'fold': fold,
+                         'factor': smearing_factor, **regression_metrics(y_val, prediction)})
+    return pd.DataFrame(rows)
+
+
+log_models = [name for name, log_target in USE_LOG_TARGET.items() if log_target]
+smearing_folds = pd.concat([cross_validate_smearing(name) for name in log_models], ignore_index=True)
+smearing_summary = (
+    smearing_folds.groupby(['Model', 'Back-transform'], sort=False)
+    .agg(MAE=('MAE', 'mean'), RMSE=('RMSE', 'mean'), MAPE=('MAPE', 'mean'), factor=('factor', 'mean'))
+    .reset_index()
+)
+smearing_p = {}
+for name in log_models:
+    folds = smearing_folds[smearing_folds['Model'].eq(name)].pivot(index='fold', columns='Back-transform')
+    for metric in ['MAE', 'RMSE']:
+        _, smearing_p[(name, metric)] = corrected_paired_ttest(
+            folds[(metric, 'exp × smearing')], folds[(metric, 'exp only')], FOLD_TRAIN_SIZE, FOLD_TEST_SIZE)
+smearing_summary['p (MAE)'] = [smearing_p[(m, 'MAE')] if b != 'exp only' else np.nan
+                               for m, b in zip(smearing_summary['Model'], smearing_summary['Back-transform'])]
+smearing_summary['p (RMSE)'] = [smearing_p[(m, 'RMSE')] if b != 'exp only' else np.nan
+                                for m, b in zip(smearing_summary['Model'], smearing_summary['Back-transform'])]
+display(smearing_summary.style.format({
+    'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'MAPE': '{:.1f}%', 'factor': '{:.4f}',
+    'p (MAE)': '{:.3f}', 'p (RMSE)': '{:.3f}',
+}, na_rep='-').hide(axis='index').set_caption("Duan's smearing on the log-target models: 5-fold CV (EGP)"))
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 31}]
 DISPLAY_NAMES = {
     'Linear Regression': 'Linear Regression',
     'Ridge Regression': 'Ridge Regression (tuned)',
     'Decision Tree': 'Decision Tree (tuned)',
     'Random Forest': 'Random Forest (tuned)',
+    'Gradient Boosting': 'Gradient Boosting (tuned)',
 }
 final_models = {'Median baseline': DummyRegressor(strategy='median').fit(X_train, y_train)}
 for model_name, regressor in FINAL_REGRESSORS.items():
@@ -947,19 +1112,40 @@ display(test_results.style.format(
     {'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'R2': '{:.3f}', 'MAPE': '{:.1f}%'}
 ).hide(axis='index'))
 
-# CV MAE of each final configuration (with or without clusters, as chosen in Section 10).
-ablation_indexed = kmeans_ablation.set_index('Model')
-cv_mae = {
-    DISPLAY_NAMES[name]: ablation_indexed.loc[name, 'CV MAE with clusters' if USE_CLUSTERS[name] else 'CV MAE without clusters']
-    for name in FINAL_REGRESSORS
-}
+# Per-fold CV MAE of each final configuration (with or without clusters, as chosen in Section 10).
+cv_folds = {DISPLAY_NAMES[name]: fold_mae[(name, USE_CLUSTERS[name])] for name in FINAL_REGRESSORS}
+cv_mae = {name: folds.mean() for name, folds in cv_folds.items()}
+cv_std = {name: folds.std(ddof=1) for name, folds in cv_folds.items()}
 BEST_MODEL_NAME = min(cv_mae, key=cv_mae.get)
+
+cv_table = pd.DataFrame({'CV MAE': cv_mae, 'CV MAE std': cv_std}).sort_values('CV MAE')
+display(cv_table.style.format('{:,.0f}').set_caption('5-fold CV MAE (EGP), mean and standard deviation'))
 print(f'Model selected by cross-validated MAE: {BEST_MODEL_NAME} (CV MAE {cv_mae[BEST_MODEL_NAME]:,.0f} EGP)')
+
+
+def pairwise_tests(folds: dict, pairs: list) -> pd.DataFrame:
+    rows = []
+    for a, b in pairs:
+        diff = folds[a] - folds[b]
+        t_stat, p_value = corrected_paired_ttest(folds[a], folds[b], FOLD_TRAIN_SIZE, FOLD_TEST_SIZE)
+        rows.append({'Model A': a, 'Model B': b, 'Mean MAE difference A - B': diff.mean(),
+                     'Std of fold differences': diff.std(ddof=1), 't': t_stat, 'p-value': p_value})
+    return pd.DataFrame(rows)
+
+
+ranked = list(cv_table.index)
+own_pairs = [(ranked[0], other) for other in ranked[1:]]
+if ('Ridge Regression (tuned)', 'Random Forest (tuned)') not in own_pairs:  # the Milestone 2 comparison
+    own_pairs.append(('Ridge Regression (tuned)', 'Random Forest (tuned)'))
+own_model_tests = pairwise_tests(cv_folds, own_pairs)
+display(own_model_tests.style.format({
+    'Mean MAE difference A - B': '{:+,.0f}', 'Std of fold differences': '{:,.0f}', 't': '{:.2f}', 'p-value': '{:.3f}',
+}).hide(axis='index').set_caption('Corrected paired t-tests on per-fold CV MAE (negative = A is better)'))
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 29}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 32}]
 plot_models = [name for name in final_models if name != 'Median baseline']
-fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+fig, axes = plt.subplots(2, 3, figsize=(20, 12))
 limits = (y_test.min() * 0.8, y_test.max() * 1.2)
 for ax, name in zip(axes.flat, plot_models):
     metrics = regression_metrics(y_test, test_predictions[name])
@@ -973,12 +1159,14 @@ for ax, name in zip(axes.flat, plot_models):
     ax.set_xlabel('Actual price (EGP, log scale)')
     ax.set_ylabel('Predicted price (EGP, log scale)')
     ax.legend(loc='upper left')
+for ax in axes.flat[len(plot_models):]:
+    ax.set_visible(False)
 plt.tight_layout()
 save_figure(fig, 'predicted_vs_actual.png')
 plt.show()
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 30}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 33}]
 band_edges = y_train.quantile([0, 0.2, 0.4, 0.6, 0.8, 1.0]).to_numpy().copy()  # writable copy
 band_edges[0], band_edges[-1] = -np.inf, np.inf
 band_labels = [
@@ -1005,7 +1193,27 @@ display(
 )
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 31}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 34}]
+predicted_bands = pd.cut(pd.Series(test_predictions[BEST_MODEL_NAME], index=y_test.index),
+                         bins=band_edges, labels=band_labels)
+band_confusion = pd.crosstab(test_bands, predicted_bands, normalize='index').reindex(
+    index=band_labels, columns=band_labels, fill_value=0)
+band_accuracy = (test_bands == predicted_bands).mean()
+adjacent_share = (np.abs(test_bands.cat.codes - predicted_bands.cat.codes) <= 1).mean()
+print(f'{BEST_MODEL_NAME}: {band_accuracy:.1%} of test listings predicted in the correct band, '
+      f'{adjacent_share:.1%} in the correct or a neighbouring band.')
+
+fig, ax = plt.subplots(figsize=(7.5, 6))
+sns.heatmap(band_confusion * 100, annot=True, fmt='.1f', cmap='Blues', cbar_kws={'label': '% of actual band'}, ax=ax)
+ax.set_title(f'Price-band confusion matrix: {BEST_MODEL_NAME}')
+ax.set_xlabel('Predicted price band (EGP)')
+ax.set_ylabel('Actual price band (EGP)')
+plt.tight_layout()
+save_figure(fig, 'price_band_confusion.png')
+plt.show()
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, caption={Notebook code cell 35}]
 best_model = final_models[BEST_MODEL_NAME]
 importance = permutation_importance(
     best_model, X_test, y_test, scoring='neg_mean_absolute_error',
@@ -1029,7 +1237,7 @@ save_figure(fig, 'permutation_importance.png')
 plt.show()
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 32}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 36}]
 AI_SCRIPT = PROJECT_ROOT / 'AI_Baseline' / 'ai_baseline_script.py'
 
 with tempfile.TemporaryDirectory() as run_dir:
@@ -1042,7 +1250,7 @@ print(f'AI script finished in {time.perf_counter() - start:,.0f}s without modifi
 print(ai_run.stdout)
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 33}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 37}]
 AI_NUMERIC = ['year', 'km', 'km_per_year', 'transmission']
 AI_CATEGORICAL = ['brand', 'brand_model', 'fuel', 'governorate', 'area']
 listings_by_id = df.set_index('id')  # clean snapshot with its original columns
@@ -1116,21 +1324,27 @@ display(per_fold.style.format({'MAE (EGP)': '{:,.0f}', 'MAPE %': '{:.1f}'}).hide
         .set_caption('AI LightGBM: cross-validation scores per fold'))
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 34}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 38}]
+AI_NAME = 'AI baseline: LightGBM (Claude Opus 5.5)'
+all_folds = {**cv_folds, AI_NAME: -ai_cv['test_MAE']}
+
 comparison = test_results.set_index('Model').copy()
-comparison['CV MAE'] = pd.Series(cv_mae)
-comparison.loc['AI baseline: LightGBM (Claude Opus 5.5)'] = {**ai_test, 'CV MAE': ai_cv_summary['MAE']}
+comparison.loc[AI_NAME] = ai_test
+comparison['CV MAE'] = pd.Series({name: folds.mean() for name, folds in all_folds.items()})
+comparison['CV MAE std'] = pd.Series({name: folds.std(ddof=1) for name, folds in all_folds.items()})
 comparison = comparison.sort_values('CV MAE', na_position='last')
 display(comparison.reset_index().style.format(
-    {'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'R2': '{:.3f}', 'MAPE': '{:.1f}%', 'CV MAE': '{:,.0f}'}, na_rep='-'
+    {'MAE': '{:,.0f}', 'RMSE': '{:,.0f}', 'R2': '{:.3f}', 'MAPE': '{:.1f}%', 'CV MAE': '{:,.0f}',
+     'CV MAE std': '{:,.0f}'}, na_rep='-'
 ).hide(axis='index').set_caption('Test-set scores and CV MAE (EGP)'))
 
-ai_gain_cv = cv_mae[BEST_MODEL_NAME] - ai_cv_summary['MAE']
-print(f'CV MAE: AI LightGBM is {ai_gain_cv:,.0f} EGP lower than {BEST_MODEL_NAME} '
-      f'(fold std of the AI model: {ai_cv_summary["MAE_std"]:,.0f} EGP).')
+ai_tests = pairwise_tests(all_folds, [(AI_NAME, name) for name in cv_table.index[:2]])
+display(ai_tests.style.format({
+    'Mean MAE difference A - B': '{:+,.0f}', 'Std of fold differences': '{:,.0f}', 't': '{:.2f}', 'p-value': '{:.3f}',
+}).hide(axis='index').set_caption('AI baseline against my two best models: corrected paired t-tests'))
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 35}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 39}]
 key_columns = [c for c in df.columns if c not in ('id', 'fingerprint')]
 row_hash = pd.Series(pd.util.hash_pandas_object(df[key_columns], index=False).to_numpy(), index=df['id'])
 city_text = df['city'].astype(str)
@@ -1139,7 +1353,7 @@ ai_governorates = city_text.str.rsplit(',', n=1).str[-1].str.strip()
 assumption_checks = pd.DataFrame([
     ('Listings identical to another listing in every field except id/fingerprint',
      int(row_hash.duplicated().sum())),
-    ('Test listings with an identical twin in the training set',
+    ('Test listings with an identical twin in the training set (after Section 4)',
      int(row_hash.loc[id_test].isin(set(row_hash.loc[id_train])).sum())),
     ('City values with no comma, so the AI sets area = governorate',
      int((~city_text.str.contains(',')).sum())),
@@ -1154,7 +1368,7 @@ display(assumption_checks.style.hide(axis='index'))
 display(ai_governorates.value_counts().rename('listings').to_frame().T)
 \end{lstlisting}
 
-\begin{lstlisting}[language=Python, caption={Notebook code cell 36}]
+\begin{lstlisting}[language=Python, caption={Notebook code cell 40}]
 best_test = test_results.set_index('Model').loc[BEST_MODEL_NAME]
 baseline_test = test_results.set_index('Model').loc['Median baseline']
 target_lines = '\n'.join(
@@ -1169,7 +1383,8 @@ display(Markdown(f'''### Key results
 - Selected model (lowest CV MAE): **{BEST_MODEL_NAME}**, with CV MAE {cv_mae[BEST_MODEL_NAME]:,.0f} EGP.
 - On the held-out test set it achieves **MAE {best_test["MAE"]:,.0f} EGP**, RMSE {best_test["RMSE"]:,.0f} EGP, R² {best_test["R2"]:.3f}, MAPE {best_test["MAPE"]:.1f}%. The median-price baseline scores MAE {baseline_test["MAE"]:,.0f} EGP and R² {baseline_test["R2"]:.3f}.
 - The most important input by permutation importance is **`{importance_table.iloc[0]["Feature"]}`**.
-- The AI baseline (LightGBM written by Claude Opus 5.5) scores CV MAE {ai_cv_summary["MAE"]:,.0f} EGP and test MAE {ai_test['MAE']:,.0f} EGP on the same split, the lowest of every model here, so it is the recommended model.
+- The AI baseline (LightGBM written by Claude Opus 5.5) scores CV MAE {ai_cv_summary["MAE"]:,.0f} EGP and test MAE {ai_test['MAE']:,.0f} EGP on the same split. Against {BEST_MODEL_NAME}, the corrected paired t-test gives p = {ai_tests.iloc[0]["p-value"]:.3f}.
+- Price bands: {band_accuracy:.1%} of test listings are predicted in the correct band and {adjacent_share:.1%} in the correct or a neighbouring band.
 '''))
 \end{lstlisting}
 

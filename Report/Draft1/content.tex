@@ -1,13 +1,10 @@
 \section{Introduction}
-This project explores predicting used car prices in Egypt using supervised machine learning~\citep{project-repository}. Having a clear, accurate price estimate helps buyers, sellers, and online platforms navigate the market with reliable, data-backed vehicle valuations. Because advertised car prices are continuous values measured in Egyptian pounds (EGP), we treat this task as a regression problem.
+This project predicts the advertised price of a used car in Egypt, in Egyptian pounds (EGP), from its listing. Price is continuous, so the task is regression. Earlier studies predicted used-car prices from newspaper adverts in Mauritius~\citep{pudaruth2014} and from scraped listings in Bosnia and Herzegovina~\citep{gegic2019}. This project compares five regressors on scraped Egyptian listings under one cross-validation protocol.
 
-The dataset was built by scraping listings directly from Hatla2ee. After initial cleaning, the snapshot contains 14,556 used car listings, capturing key details such as model year, mileage, transmission type, fuel type, brand, model, and location. The advertised price serves as the target variable. After data preparation, 14,487 listings form the dataset used to train, compare, and evaluate the regression models.
+The data was scraped from the Egyptian listing site Hatla2ee on 13 October 2026. The snapshot has 14,556 listings with model year, mileage, transmission, fuel type, brand, model and location, and the advertised price is the target.
 
 \section{Data preparation}
-I first ran an exploratory data analysis (EDA) on the full 14,556-listing snapshot. The analysis examined data types, missing values, feature cardinality, duplicate records, numerical distributions, category frequencies, and how potential predictors correlate with price.
-The raw dataset contained no exact duplicate rows, listing IDs, or fingerprints. However, three features, ad\_date, color, and class, were entirely missing and therefore had no predictive value, so they were removed. Visualizations and summary statistics showed that prices were heavily right-skewed, while year, mileage, brand, model, fuel type, transmission, and location stood out as strong potential predictors. Text-based mileage values, such as ``30,000 KM'', were parsed and converted into a clean numerical column named mileage\_km.
-
-See Figure~\ref{fig:numerical-distributions}.
+An exploratory data analysis (EDA) of the full snapshot checked types, missing values, cardinality, duplicates, distributions and correlation with price. The scraper had already removed exact duplicate rows and duplicate fingerprints. Three columns, ad\_date, color and class, were empty and were removed. Prices were heavily right-skewed (Figure~\ref{fig:numerical-distributions}). Mileage text such as ``30,000 KM'' was parsed into a numeric column.
 
 \begin{figure}[H]
 \centering
@@ -16,17 +13,19 @@ See Figure~\ref{fig:numerical-distributions}.
 \label{fig:numerical-distributions}
 \end{figure}
 
-Next, I applied strict data validation rules. I filtered out listings with missing mileage or extreme values of 1,000,000 km or higher, as well as model years outside a realistic 1950--2026 range. Prices were required to be positive and below 100,000,000 EGP (all listings met this condition). In total, 41 records failed the mileage check and 29 failed the year check; accounting for overlap, 69 records were removed, leaving 14,487 listings for modeling.
+Validation rules removed 69 listings with missing mileage, mileage of 1,000,000 km or more, or a model year outside 1950 to 2026. Every price was positive and below 100,000,000 EGP.
 
-Categorical features were standardized before modeling. Fuel entries were mapped into consistent categories, transmission types were grouped into Automatic, Manual, or Unknown, and cities were mapped to their broader governorates. Unmapped locations were retained as ``Other / Unmapped'' rather than removed. Finally, the title text was dropped because it repeated the brand, model, and year information, while id and fingerprint were excluded from modeling because they identify listings rather than describe vehicles.
+The AI baseline (Section~\ref{sec:ai}) warned that scraped sites repeat listings. I found 201 listings identical to another in every field except the identifiers, the same car posted again under a new ID. In the Milestone 3 split, 58 test listings had their twin in the training set, which made test errors optimistic. I kept the copy with the lowest ID, leaving 14,286 listings.
 
-The brief asks for a working subsample drawn with the student ID. That step was not applied. The dataset was collected with my own scraper rather than downloaded from a public source, and Dr Batoul confirmed that the ID-based subsample is not needed. Every result therefore uses the full 2026-10-13 snapshot, with seed 42 for every random step.
+Fuel and transmission values were mapped to consistent categories, and cities to their governorates, with unmapped locations kept as ``Other / Unmapped''. The title repeats brand, model and year, and id and fingerprint identify listings, so these were not used as features.
 
-To prevent data leakage, transformations like imputation, scaling, and encoding are fitted strictly after splitting the data into training and test sets. Numerical features undergo median imputation followed by standardization, while categorical features use most-frequent-value imputation and one-hot encoding. This workflow ensures that test set information never influences the transformations learned during training.
+The brief asks for a working subsample drawn with the student ID. That step was not applied. The dataset was collected with my own scraper rather than downloaded from a public source, and Dr Batoul confirmed that the ID-based subsample is not needed. Every result therefore uses the full snapshot, with seed 42 for every random step.
 
 \section{Implementation}
 \subsection{Experimental protocol}
-The 14,487 listings were split 80/20 into training (11,589) and test (2,898) sets, stratified by price decile with a fixed seed of 42. The test set was used only once, for the final evaluation. Every modelling decision was made with shuffled 5-fold cross-validation (CV) on the training set~\citep{kohavi1995}. Each model is a single scikit-learn~\citep{pedregosa2011} pipeline (Snippet~\ref{lst:pipeline}), so imputation, scaling, encoding, and clustering are re-fitted inside every fold. Mean absolute error (MAE) was chosen as the primary selection metric because it reads directly as the typical pricing error in EGP and is less dominated than RMSE by the few luxury cars. RMSE, $R^2$, and MAPE are reported alongside it.
+The 14,286 listings were split 80/20 into training (11,428) and test (2,858) sets, stratified by price decile with seed 42. Every modelling decision used shuffled 5-fold cross-validation (CV) on the training set~\citep{kohavi1995}. The test set was used only after all choices were fixed. Each model is a single scikit-learn~\citep{pedregosa2011} pipeline (Snippet~\ref{lst:pipeline}), so test data never influences preprocessing. Inside every fold, numbers get median imputation and standardisation, and categories get most-frequent imputation and one-hot encoding. Mean absolute error (MAE) is the selection metric because it reads directly as the typical pricing error in EGP and is less dominated than RMSE by the few luxury cars. RMSE, $R^2$ and MAPE are reported alongside it.
+
+Two models are compared with the corrected resampled t-test~\citep{nadeau2003} on their per-fold MAE. The training folds overlap, so a plain paired t-test underestimates the variance, and the correction inflates it by the ratio of validation to training size.
 
 \begin{lstlisting}[language=Python, caption={Model construction (abridged from the notebook).}, label={lst:pipeline}]
 def build_model(regressor, log_target, use_clusters=True):
@@ -39,7 +38,7 @@ def build_model(regressor, log_target, use_clusters=True):
 \end{lstlisting}
 
 \subsection{Unsupervised feature engineering}
-K-Means~\citep{lloyd1982} was applied to the standardised model year and mileage to discover vehicle age and usage segments. Each listing's cluster membership was one-hot encoded and added as model features. Because the inertia curve has no sharp elbow, $k$ was chosen on the training set by the silhouette score~\citep{rousseeuw1987}, which peaked at $k=3$ (0.462; Figure~\ref{fig:kmeans}). The clusters are interpretable. The first holds recent, low-mileage cars (median year 2021, 73,000 km, 1.03M EGP). The second holds older, high-mileage cars (2011, 227,750 km, 460,000 EGP). The third holds very old cars (1999, 210,000 EGP), 28\% of which are listed with zero mileage, which suggests that the mileage was not recorded rather than genuinely zero. The clustering was implemented as a custom transformer, so it is also fitted inside each CV fold.
+K-Means~\citep{lloyd1982} on the standardised model year and mileage finds age and usage segments, added to the features as one-hot cluster columns. The inertia curve has no sharp elbow, so $k$ was chosen by the silhouette score~\citep{rousseeuw1987}, which peaked at $k=3$ (0.463; Figure~\ref{fig:kmeans}). The clusters hold recent, low-mileage cars (median 2021, 72,000 km, 1.02M EGP), older high-mileage cars (2011, 225,000 km, 465,000 EGP) and very old cars (1999, 210,000 EGP). In the last cluster 27\% are listed at 0 km, which suggests unrecorded mileage. The clustering is a custom transformer fitted inside each fold.
 
 \begin{figure}[H]
 \centering
@@ -49,7 +48,9 @@ K-Means~\citep{lloyd1982} was applied to the standardised model year and mileage
 \end{figure}
 
 \subsection{Supervised models and target transformation}
-Four regressors were compared: multiple linear regression (OLS), Ridge regression~\citep{hoerl1970}, a CART decision tree~\citep{breiman1984}, and a random forest~\citep{breiman2001}. Because price is strongly right-skewed, each model was first cross-validated with default hyperparameters on both raw price and $\log(\text{price})$. Log-scale predictions were back-transformed with $\exp$, so all metrics are in EGP (Table~\ref{tab:baseline}).
+Five regressors were compared: multiple linear regression (OLS), Ridge regression~\citep{hoerl1970}, a CART decision tree~\citep{breiman1984}, a random forest~\citep{breiman2001} and histogram gradient boosting~\citep{friedman2001,ke2017}. Boosting split poorly on about 1,000 sparse one-hot columns, so it uses native categories for transmission, fuel, brand and governorate. Model has over 900 values, above the native limit of 255, so it is target-encoded~\citep{micci2001} with internal cross-fitting.
+
+Each model was first cross-validated with default hyperparameters on raw price and on $\log(\text{price})$, with log predictions back-transformed by $\exp$ (Table~\ref{tab:baseline}).
 
 \begin{table}[H]
 \centering
@@ -59,18 +60,19 @@ Four regressors were compared: multiple linear regression (OLS), Ridge regressio
 \toprule
 Model & Raw price & Log price & Target kept \\
 \midrule
-Linear regression & 290,860 & 178,930 & log \\
-Ridge ($\alpha=1$) & 301,194 & 187,381 & log \\
-Decision tree & 212,014 & 214,476 & raw \\
-Random forest & 181,414 & 184,413 & raw \\
+Linear regression & 289,018 & 175,665 & log \\
+Ridge ($\alpha=1$) & 297,383 & 183,319 & log \\
+Decision tree & 212,279 & 211,036 & log \\
+Random forest & 180,007 & 181,641 & raw \\
+Gradient boosting & 213,864 & 184,264 & log \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The log target reduced the linear models' MAE by 38\%. Car prices behave multiplicatively (each year of age or a premium brand changes price by a percentage, not a fixed amount), and a linear model can only express that on the log scale. The tree models already capture non-linear effects through their splits, so for them the log target changed MAE by less than 2\%, and they were kept on raw price.
+The log target reduced the linear models' MAE by 38 to 39\%. Car prices behave multiplicatively, since a year of age or a premium brand changes price by a percentage, and a linear model can only express that on the log scale. For the single tree and the forest the target changed MAE by less than 1\%, and boosting gained 14\%.
 
 \section{Hyperparameter tuning}
-Each model was tuned on its chosen target using the same five folds, and the configuration with the lowest CV MAE was refitted on the full training set (Table~\ref{tab:tuning}). Ridge and the decision tree are cheap to fit, so exhaustive grid search was used. The random forest used randomised search, which explores wide spaces more efficiently~\citep{bergstra2012}.
+Each model was tuned on its chosen target with the same folds, and the configuration with the lowest CV MAE was refitted on the training set (Table~\ref{tab:tuning}). The cheap models used grid search, and the forest and boosting used randomised search, which covers wide spaces more efficiently~\citep{bergstra2012}.
 
 \begin{table}[H]
 \centering
@@ -81,9 +83,10 @@ Each model was tuned on its chosen target using the same five folds, and the con
 \toprule
 Model & Search space & Selected & CV MAE \\
 \midrule
-Ridge & Grid: 25 log-spaced $\alpha \in [10^{-3}, 10^{3}]$ & $\alpha=0.056$ & 187,381 $\rightarrow$ 178,218 \\
-Decision tree & Grid (90): max\_depth $\{5,\dots,25,\text{None}\}$, min\_samples\_split $\{2,10,20\}$, min\_samples\_leaf $\{1,2,5,10,20\}$ & depth None, split 10, leaf 1 & 212,014 $\rightarrow$ 209,486 \\
-Random forest & Random (60 draws): n\_estimators 100--500, max\_depth $\{10,\dots,40,\text{None}\}$, min\_samples\_split $\{2,5,10\}$, min\_samples\_leaf $\{1,2,4,8\}$, max\_features $\{\text{sqrt},0.3,0.5,1.0\}$ & 330 trees, depth None, split 5, leaf 1, all features & 181,414 $\rightarrow$ 180,815 \\
+Ridge & Grid: 25 log-spaced $\alpha \in [10^{-3}, 10^{3}]$ & $\alpha=0.1$ & 183,319 $\rightarrow$ 174,334 \\
+Decision tree & Grid (525): max\_depth $\{5,\dots,30,\text{None}\}$, min\_samples\_split $\{2,10,20\}$, min\_samples\_leaf $\{1,2,5,10,20\}$, ccp\_alpha $\{0,10^{7},\dots,10^{10}\}$ & depth None, split 10, leaf 1, no pruning & 211,036 $\rightarrow$ 201,631 \\
+Random forest & Random (60 draws): n\_estimators 100 to 500, max\_depth $\{10,\dots,40,\text{None}\}$, min\_samples\_split $\{2,5,10\}$, min\_samples\_leaf $\{1,2,4,8\}$, max\_features $\{\text{sqrt},0.3,0.5,1.0\}$ & 330 trees, depth None, split 5, leaf 1, all features & 180,007 $\rightarrow$ 179,031 \\
+Gradient boosting & Random (40 draws): learning rate 0.01 to 0.3, 100 to 1,000 iterations, 8 to 127 leaves per tree, min\_samples\_leaf 5 to 59, L2 penalty $10^{-3}$ to 10, max\_features 0.4 to 1.0 & rate 0.027, 598 iterations, 88 leaves, leaf 12, 41\% of features & 184,264 $\rightarrow$ 174,644 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -95,11 +98,11 @@ Random forest & Random (60 draws): n\_estimators 100--500, max\_depth $\{10,\dot
 \label{fig:tuning}
 \end{figure}
 
-Ridge gained the most from tuning (4.9\%). Its validation MAE is flat for $\alpha \le 0.1$ and rises steeply beyond $\alpha=1$ (Figure~\ref{fig:tuning}), so the default $\alpha=1$ over-shrank the coefficients of the roughly 1,000 one-hot columns. The decision tree's validation MAE fell steadily with depth, while its training MAE approached zero. The best tree is therefore fully grown and limited only by min\_samples\_split, and its large gap between training and CV MAE (84,171 vs.\ 209,486 EGP) shows that it still overfits. The random forest gained only 0.3\% from 60 random draws, so its defaults were already close to optimal for this data.
+Boosting gained the most from tuning (5.2\%), then Ridge (4.9\%), whose validation MAE rises steeply beyond $\alpha=1$ (Figure~\ref{fig:tuning}). In Milestone 2 the best tree sat at the edge of the grid. No depth limit is already the unbounded end, so I added depth 30 and cost-complexity pruning, with ccp\_alpha values spanning the tree's pruning path. Pruning never helped, so the best tree is still fully grown, and its training and CV MAE (82,624 vs.\ 201,631 EGP) show that it overfits. The forest gained only 0.5\%.
 
 \section{Results analysis}
 \subsection{Contribution of the K-Means features}
-Each tuned model was cross-validated again without the cluster columns, using identical folds (Table~\ref{tab:ablation}). The clusters lowered MAE only for the decision tree (1.1\%), and they slightly worsened the linear models. They were therefore kept only in the tree. Because the clusters are a coarse function of year and mileage, which every model already receives directly, they add little new information. The single tree benefits most because the cluster columns offer it ready-made age and usage splits.
+Each tuned model was cross-validated again without the cluster columns (Table~\ref{tab:ablation}). The clusters lowered MAE for boosting (0.96\%) and the single tree (0.83\%), barely changed the forest, and slightly worsened the linear models, so each model keeps them only if they helped. They give tree models a ready-made split on age and usage together.
 
 \begin{table}[H]
 \centering
@@ -109,44 +112,79 @@ Each tuned model was cross-validated again without the cluster columns, using id
 \toprule
 Model & With clusters & Without & Change \\
 \midrule
-Linear regression & 178,930 & 178,425 & +0.28\% \\
-Ridge (tuned) & 178,218 & 177,579 & +0.36\% \\
-Decision tree (tuned) & 209,486 & 211,785 & $-$1.09\% \\
-Random forest (tuned) & 180,815 & 180,800 & +0.01\% \\
+Linear regression & 175,665 & 175,056 & +0.35\% \\
+Ridge (tuned) & 174,334 & 173,665 & +0.39\% \\
+Decision tree (tuned) & 201,631 & 203,320 & $-$0.83\% \\
+Random forest (tuned) & 179,031 & 179,081 & $-$0.03\% \\
+Gradient boosting (tuned) & 174,644 & 176,337 & $-$0.96\% \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Test-set performance}
+\subsection{Testing the diagnosed fixes}
+Milestone 2 diagnosed two problems without testing a fix (Table~\ref{tab:fixes}). Setting 0 km on cars over one year old to missing significantly lowered the CV MAE of Ridge and linear regression by 0.9\%. It raised the error of boosting and the single tree, which can isolate 0 km with a split.
+
+$\exp$ of a predicted log-mean returns roughly the conditional median, which under-predicts the mean price. Duan's smearing~\citep{duan1983} multiplies each prediction by the mean of $\exp(\text{residual})$ on the training fold, 1.022 for Ridge. It lowered RMSE but not MAE, because a median-type prediction minimises absolute error. Both fixes are reported as ablations, so every model in Section~\ref{sec:test} uses one pipeline.
+
 \begin{table}[H]
 \centering
-\caption{Final configurations on the held-out test set (2,898 listings).}
+\caption{Diagnosed fixes: 5-fold CV error (EGP) before $\rightarrow$ after, with corrected paired t-test p-values.}
+\label{tab:fixes}
+\begin{tabular}{llrrr}
+\toprule
+Fix & Model & CV MAE & CV RMSE & $p$ \\
+\midrule
+0 km as missing & Ridge & 173,665 $\rightarrow$ 172,137 & -- & 0.001 \\
+0 km as missing & Linear regression & 175,056 $\rightarrow$ 173,487 & -- & $<$0.001 \\
+0 km as missing & Gradient boosting & 174,644 $\rightarrow$ 176,572 & -- & 0.133 \\
+Smearing & Ridge & 173,665 $\rightarrow$ 173,705 & 582,487 $\rightarrow$ 576,712 & 0.063 (RMSE) \\
+Smearing & Gradient boosting & 174,644 $\rightarrow$ 175,194 & 588,443 $\rightarrow$ 586,961 & 0.019 (RMSE) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Test-set performance}\label{sec:test}
+\begin{table}[H]
+\centering
+\caption{Final configurations on the held-out test set (2,858 listings), with 5-fold CV MAE $\pm$ one standard deviation across folds.}
 \label{tab:test}
 \begin{tabular}{lrrrrr}
 \toprule
 Model & MAE & RMSE & $R^2$ & MAPE & CV MAE \\
 \midrule
-Ridge (tuned, log) & 168,068 & 603,839 & 0.848 & 14.6\% & \textbf{177,579} \\
-Linear regression (log) & 169,030 & 596,636 & 0.852 & 14.9\% & 178,425 \\
-Random forest (tuned) & \textbf{159,927} & 560,160 & 0.870 & 14.9\% & 180,800 \\
-Decision tree (tuned) & 179,020 & 553,190 & 0.873 & 17.2\% & 209,486 \\
-Median-price baseline & 749,911 & 1,615,693 & $-$0.085 & 92.1\% & -- \\
+Ridge (tuned, log) & 175,340 & 591,694 & 0.840 & 14.6\% & \textbf{173,665} $\pm$ 11,545 \\
+Gradient boosting (tuned, log) & \textbf{173,579} & 590,312 & 0.841 & \textbf{13.6\%} & 174,644 $\pm$ 11,736 \\
+Linear regression (log) & 174,753 & \textbf{584,383} & \textbf{0.844} & 14.7\% & 175,056 $\pm$ 11,784 \\
+Random forest (tuned) & 180,189 & 649,418 & 0.807 & 15.1\% & 179,031 $\pm$ 13,794 \\
+Decision tree (tuned, log) & 205,019 & 745,887 & 0.745 & 17.0\% & 201,631 $\pm$ 11,101 \\
+Median-price baseline & 746,259 & 1,544,891 & $-$0.092 & 88.0\% & -- \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-All four models reduce MAE by a factor of 4.2--4.7 compared with predicting the median price (Table~\ref{tab:test}). Among my four models, tuned Ridge has the lowest CV MAE and is therefore selected. The random forest achieved the lowest test MAE. However, the gaps between the two (3,200 EGP in CV and 8,100 EGP on test) are both smaller than the fold-to-fold standard deviation of about 10,000 EGP, so neither model is clearly better. Choosing the forest because of its test score would also bias the reported estimate~\citep{cawley2010}.
+All five models cut MAE by a factor of 3.6 to 4.3 compared with predicting the median price (Table~\ref{tab:test}). Ridge has the lowest CV MAE and is selected. The corrected t-test finds no significant difference between Ridge and boosting ($p=0.74$), linear regression ($p=0.46$) or the forest ($p=0.35$). Only the decision tree is significantly worse ($p=0.003$). Ridge, boosting, linear regression and the forest are statistically tied, so the choice rests on interpretability and speed. Ridge fits in under a second, and its coefficients read as percentage price effects. Choosing boosting for its test MAE would bias the reported estimate~\citep{cawley2010}.
 
-The metrics also disagree in a systematic way. The log-target linear models have the best MAE and MAPE but the worst RMSE, and the raw-target trees show the reverse. Exponentiating a predicted log-mean returns roughly the conditional median, which systematically under-predicts expensive cars~\citep{duan1983}. This is visible as points below the diagonal above $10^{7}$ EGP in Figure~\ref{fig:pred-actual}, and these few large errors dominate RMSE. By price band, every model is least accurate for the cheapest fifth of cars ($\le$340,000 EGP: 24.5\% MAPE for Ridge), where condition matters more than specification, and most accurate between 580,000 and 825,000 EGP (9.9\%).
+Removing the repeated listings raised every test error. The forest's test MAE rose from 159,927 to 180,189 EGP and Ridge's from 168,068 to 175,340 EGP, because a fully grown tree predicts a repeated car almost exactly.
+
+Every model under-predicts the most expensive cars (Figure~\ref{fig:pred-actual}). By price band, every model is least accurate for the cheapest fifth of cars ($\le$350,000 EGP: 23.3\% MAPE for Ridge), where condition matters more than specification.
 
 \begin{figure}[H]
 \centering
-\includegraphics[width=0.85\linewidth]{predicted_vs_actual.png}
+\includegraphics[width=\linewidth]{predicted_vs_actual.png}
 \caption{Predicted against actual test-set prices (log scales).}
 \label{fig:pred-actual}
 \end{figure}
 
-Permutation importance on the selected model (Figure~\ref{fig:importance}) shows that brand, year, and model dominate the predictions. Shuffling them raises MAE by 575,490, 368,321, and 315,841 EGP respectively. Mileage adds only 18,652 EGP, consistent with its overlap with year and its unreliable zero entries, and governorate contributes almost nothing.
+Confusion matrices apply to classification, so I assigned Ridge's actual and predicted test prices to the same five bands instead (Figure~\ref{fig:confusion}). Ridge places 82.7\% of listings in the correct band and 99.2\% within one band. Only 74\% of the two narrow middle bands land correctly.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.6\linewidth]{price_band_confusion.png}
+\caption{Price-band confusion matrix for tuned Ridge on the test set (\% of each actual band).}
+\label{fig:confusion}
+\end{figure}
+
+Permutation importance (Figure~\ref{fig:importance}) shows that brand, year and model dominate. Shuffling them raises MAE by 545,689, 368,414 and 293,585 EGP. Mileage adds only 17,366 EGP, as it overlaps with year and has unreliable zeros.
 
 \begin{figure}[H]
 \centering
@@ -155,8 +193,8 @@ Permutation importance on the selected model (Figure~\ref{fig:importance}) shows
 \label{fig:importance}
 \end{figure}
 
-\section{AI baseline critique}
-Claude Opus 5.5 was given the same problem in a separate session with no access to this project and with tool use blocked. The prompt listed the columns and 20 random rows, and asked for one complete, tuned script (Appendix~\ref{app:ai}). It proposed LightGBM~\citep{ke2017} on $\log(1+\text{price})$, tuned by a 40-draw randomised search. The script ran unchanged. I then refitted its exact pipeline on my training set and scored it on my CV folds and test set (Table~\ref{tab:ai}).
+\section{AI baseline critique}\label{sec:ai}
+Claude Opus 5.5 was given the same problem in a separate session with no access to this project and tool use blocked. The prompt listed the columns and 20 random rows and asked for one complete, tuned script (Appendix~\ref{app:ai}). It proposed LightGBM~\citep{ke2017} on $\log(1+\text{price})$ with a 40-draw randomised search, and the script ran unchanged. I refitted its pipeline on my training set and scored it on my folds and test set (Table~\ref{tab:ai}).
 
 \begin{table}[H]
 \centering
@@ -166,59 +204,71 @@ Claude Opus 5.5 was given the same problem in a separate session with no access 
 \toprule
 Model & CV MAE & MAE & RMSE & $R^2$ & MAPE \\
 \midrule
-AI baseline: LightGBM (log) & \textbf{167,671} & \textbf{147,634} & \textbf{528,405} & \textbf{0.884} & \textbf{13.4\%} \\
-Ridge (tuned, log) & 177,579 & 168,068 & 603,839 & 0.848 & 14.6\% \\
-Random forest (tuned) & 180,800 & 159,927 & 560,160 & 0.870 & 14.9\% \\
+AI baseline: LightGBM (log) & \textbf{167,418} $\pm$ 14,889 & \textbf{170,317} & 620,035 & 0.824 & \textbf{13.2\%} \\
+Ridge (tuned, log) & 173,665 $\pm$ 11,545 & 175,340 & 591,694 & 0.840 & 14.6\% \\
+Gradient boosting (tuned, log) & 174,644 $\pm$ 11,736 & 173,579 & \textbf{590,312} & \textbf{0.841} & 13.6\% \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The AI model has the lowest CV MAE, 9,909 EGP below Ridge, and the best score on every test metric. Gradient boosting learns interactions, such as depreciation that differs by brand, which Ridge cannot express. Its joint brand-and-model category also separates labels such as ``Other'' that recur across brands.
+The AI model has the lowest CV MAE, 6,247 EGP below Ridge and 7,225 EGP below my boosting model, but neither gap is significant ($p=0.40$ and $p=0.14$). On the test set it has the lowest MAE and MAPE but the highest RMSE of the three.
 
-Some of its choices were better than mine. It treated zero mileage on cars older than one year as missing. My modelling data keeps 770 zero-mileage listings as genuine. It also warned that scraped sites repeat listings. I checked: 201 listings match another in every field except the ID, and 58 test listings have an identical twin in the training set. This lowers every model's test error by a similar amount, so the comparison stays fair, but all test errors are slightly optimistic.
+Two of its choices were better than mine. It treated zero mileage on older cars as missing, which my ablation confirmed helps the linear models. It also warned about repeated listings. Before I removed them, its test MAE was 20,434 EGP below Ridge. After removal the gap is 5,023 EGP, so the repeats had overstated the AI's advantage.
 
-Its errors came from guessing the full dataset from 20 rows. It assumed that every location reads ``area, governorate''. In fact 5,210 listings have no comma, so it produced 45 governorate labels, including the misspelling ``Ben Suef'' and the scraping error ``Honda City 2005''. It took the newest model year in the file, 2027, as the current year, and kept 28 listings that my validation rules reject. It fitted the rare-category merge on the whole training set before cross-validation, so validation folds influenced the encoding. It tuned on log-scale MAE, which is not the error in EGP that a buyer pays. It never compared a second model family, and it reported no results because it could not run code.
+Its errors came from guessing the full dataset from 20 rows. It assumed every location reads ``area, governorate'', but 5,210 listings have no comma, so it produced 45 governorate labels, including ``Honda City 2005''. It took the newest model year, 2027, as the current year and kept 28 listings my rules reject. It fitted the rare-category merge before cross-validation, so validation folds influenced the encoding. It tuned on log-scale MAE rather than error in EGP, never compared a second model family, and reported no results because it could not run code.
 
 \section{Conclusion}
-Of my four models, tuned Ridge on log price had the lowest CV MAE, 177,579 EGP. The AI-suggested LightGBM beat it on the same folds and test set, so it is the recommended model, with a test MAE of 147,634 EGP and a MAPE of 13.4\%. Ridge remains the choice when each prediction has to be explained, because its coefficients read directly as percentage price effects. Next steps are to remove repeated listings before the split, treat zero mileage on older cars as missing, and tune LightGBM directly on MAE in EGP.
+Tuned Ridge on log price had the lowest CV MAE of my five models, 173,665 EGP, with a test MAE of 175,340 EGP and a MAPE of 14.6\%. It is statistically tied with boosting, linear regression, the forest and the AI's LightGBM, so I recommend it because it is fastest to fit and its coefficients explain each prediction. Treating zero mileage as missing lowers its CV MAE by a further 0.9\%, and smearing lowers its RMSE. The cheapest fifth of cars remains the weakest band at 23.3\% MAPE, and improving it needs condition data that the listings do not include.
 
 \clearpage
 \begin{thebibliography}{99}
 \phantomsection
 \addcontentsline{toc}{section}{References}
-\bibitem{project-repository}
-GitHub link: \url{https://github.com/yassienE4/MachineLearningCW}
-
-\bibitem{bergstra2012}
+\bibitem[Bergstra and Bengio(2012)]{bergstra2012}
 Bergstra, J. and Bengio, Y. (2012) `Random search for hyper-parameter optimization', \emph{Journal of Machine Learning Research}, 13, pp.~281--305.
 
-\bibitem{breiman1984}
+\bibitem[Breiman et~al.(1984)]{breiman1984}
 Breiman, L., Friedman, J.H., Olshen, R.A. and Stone, C.J. (1984) \emph{Classification and Regression Trees}. Belmont, CA: Wadsworth.
 
-\bibitem{breiman2001}
+\bibitem[Breiman(2001)]{breiman2001}
 Breiman, L. (2001) `Random forests', \emph{Machine Learning}, 45(1), pp.~5--32.
 
-\bibitem{cawley2010}
+\bibitem[Cawley and Talbot(2010)]{cawley2010}
 Cawley, G.C. and Talbot, N.L.C. (2010) `On over-fitting in model selection and subsequent selection bias in performance evaluation', \emph{Journal of Machine Learning Research}, 11, pp.~2079--2107.
 
-\bibitem{duan1983}
+\bibitem[Duan(1983)]{duan1983}
 Duan, N. (1983) `Smearing estimate: a nonparametric retransformation method', \emph{Journal of the American Statistical Association}, 78(383), pp.~605--610.
 
-\bibitem{hoerl1970}
+\bibitem[Friedman(2001)]{friedman2001}
+Friedman, J.H. (2001) `Greedy function approximation: a gradient boosting machine', \emph{Annals of Statistics}, 29(5), pp.~1189--1232.
+
+\bibitem[Gegic et~al.(2019)]{gegic2019}
+Gegic, E., Isakovic, B., Keco, D., Masetic, Z. and Kevric, J. (2019) `Car price prediction using machine learning techniques', \emph{TEM Journal}, 8(1), pp.~113--118. doi:10.18421/TEM81-16.
+
+\bibitem[Hoerl and Kennard(1970)]{hoerl1970}
 Hoerl, A.E. and Kennard, R.W. (1970) `Ridge regression: biased estimation for nonorthogonal problems', \emph{Technometrics}, 12(1), pp.~55--67.
 
-\bibitem{ke2017}
+\bibitem[Ke et~al.(2017)]{ke2017}
 Ke, G., Meng, Q., Finley, T., Wang, T., Chen, W., Ma, W., Ye, Q. and Liu, T.-Y. (2017) `LightGBM: a highly efficient gradient boosting decision tree', \emph{Advances in Neural Information Processing Systems}, 30, pp.~3146--3154.
 
-\bibitem{kohavi1995}
+\bibitem[Kohavi(1995)]{kohavi1995}
 Kohavi, R. (1995) `A study of cross-validation and bootstrap for accuracy estimation and model selection', \emph{Proceedings of the 14th International Joint Conference on Artificial Intelligence (IJCAI)}, pp.~1137--1145.
 
-\bibitem{lloyd1982}
+\bibitem[Lloyd(1982)]{lloyd1982}
 Lloyd, S. (1982) `Least squares quantization in PCM', \emph{IEEE Transactions on Information Theory}, 28(2), pp.~129--137.
 
-\bibitem{pedregosa2011}
+\bibitem[Micci-Barreca(2001)]{micci2001}
+Micci-Barreca, D. (2001) `A preprocessing scheme for high-cardinality categorical attributes in classification and prediction problems', \emph{ACM SIGKDD Explorations Newsletter}, 3(1), pp.~27--32.
+
+\bibitem[Nadeau and Bengio(2003)]{nadeau2003}
+Nadeau, C. and Bengio, Y. (2003) `Inference for the generalization error', \emph{Machine Learning}, 52(3), pp.~239--281.
+
+\bibitem[Pedregosa et~al.(2011)]{pedregosa2011}
 Pedregosa, F. et al. (2011) `Scikit-learn: machine learning in Python', \emph{Journal of Machine Learning Research}, 12, pp.~2825--2830.
 
-\bibitem{rousseeuw1987}
+\bibitem[Pudaruth(2014)]{pudaruth2014}
+Pudaruth, S. (2014) `Predicting the price of used cars using machine learning techniques', \emph{International Journal of Information \& Computation Technology}, 4(7), pp.~753--764.
+
+\bibitem[Rousseeuw(1987)]{rousseeuw1987}
 Rousseeuw, P.J. (1987) `Silhouettes: a graphical aid to the interpretation and validation of cluster analysis', \emph{Journal of Computational and Applied Mathematics}, 20, pp.~53--65.
 \end{thebibliography}
